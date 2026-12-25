@@ -4105,7 +4105,7 @@ end
 print(step1(7), step1(11))
 
 --== SF_R3B_701034_staged_nan_compare
--- #257: v17-only (v16j passes); fails at normal/roblox O2g2.
+-- #257: fixed in cc4c040 (PR #1), gated in tests/regress.d/0257-staged-forward-locals.luau; passes on v17.
 local LOG = {}
 local function fmt(v)
 	local t = type(v)
@@ -4174,7 +4174,7 @@ log("main1", R(pcall(main1, D[2], D[1], D[10], SD[2])))
 print(table.concat(LOG, "\n"))
 
 --== SF_R3B_701468_staged_unassigned_local
--- #257: v17-only (v16j passes); fails at normal/roblox O2g2.
+-- #257: fixed in cc4c040 (PR #1), gated in tests/regress.d/0257-staged-forward-locals.luau; passes on v17.
 local LOG = {}
 local function esc(s)
 	local o = {}

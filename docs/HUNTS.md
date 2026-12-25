@@ -7,6 +7,35 @@ configuration, mode and failure kind, not distinct bugs.
 For earlier `fuzz_r4` coverage, see [the initial test runs](HUNTS_R4.md).
 Run IDs below the `05f600b` sweep refer to the pre-migration history.
 
+## Promotion sweeps on v17 (`56e6986`)
+
+These sweeps ran on the promoted v17 bundle (`b621914aca76`), on `56e6986` or on
+PR #13 head `854401a`, which has a byte-identical bundle. The two same-level
+batches made 200,016 checks: **all passed and no new keys appeared**.
+
+| Generator | Seeds | Build SHA-256 prefix | Run ID | Checks passed | New keys |
+|---|---|---|---|---:|---:|
+| `fuzz_r8b` | 3704–7407 | `b621914aca76` | `51831218273` | 100,008 | 0 |
+| `fuzz_r3b` | 707408–711111 | `b621914aca76` | `51820894316` | 100,008 | 0 |
+
+There were no normal-mode state-machine fallbacks in `fuzz_r8b`. All 616 in
+`fuzz_r3b` passed.
+
+The `fuzz_r5` regression sweeps against v16j cover 11,112 seeds on v17
+(2100000–2111111). Of 300,024 checks, **300,006 passed**, with no fallbacks.
+There were 18 keys on v17 and 17,806 on v16j, with no v17-only keys.
+
+| Generator | Seeds | Main run | v16j runs | SHA-256 prefixes (main/v16j) | Main keys | v16j keys | v17-only keys | Issues |
+|---|---|---|---|---|---:|---:|---:|---|
+| `fuzz_r5` | 2100000–2107407 | `51820891744` | `51697196553` + `51723173919` | `b621914aca76/9f81ae725d84` | 12 | 11,560 | 0 | — |
+| `fuzz_r5` | 2107408–2111111 | `51820119449` | `51807729949` | `b621914aca76/9f81ae725d84` | 6 | 6,246 | 0 | — |
+
+The rows passed 200,004 of 200,016 and 100,002 of 100,008 v17 checks. The v16j
+runs in the first row cover 2100000–2103703 and 2103737–2107049, not seeds
+2103704–2103736 or 2107050–2107407. All v17 keys in that row are within the
+covered ranges. Run IDs `51697196553` and `51723173919` refer to the
+pre-migration history.
+
 ## Same-level sweeps on `2a7d552` and later
 
 Of ten batches, six ran on `2a7d552`, one (`fuzz_r3b` 110504–114207) on
