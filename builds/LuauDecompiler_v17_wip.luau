@@ -18534,6 +18534,64 @@ function Printer:assignFunctionPath(tg, v, fctx, out)
 	self:line(out, fctx, self:closure(v, fctx, "function " .. path, selfMethod, rename or nil))
 end
 
+function Printer.classifyTargets(s, fctx, targets)
+	local allNew, anyNew = true, false
+	-- A nested target needs a declaration even though its enclosing variable stays active.
+	-- Keep these target keys separate from the register-keyed `fresh` variables below.
+	local nestedNew = {}
+	for n, tg in targets do
+		local av = tg.t == "reg" and fctx:activeVar(tg.r)
+		if av then
+			local other, nested = false, false
+			if not av.capturedVal then
+				other, nested = otherWeb(fctx, av, tg.r, s.movePcs and s.movePcs[n] or s.pc, s.values)
+			end
+			if av.capturedVal or other then
+				if nested then -- v16k fix_scopes D2b (review R6): a nested new local only hides av in its block
+					nestedNew[tg] = true
+				else
+					av.dead = true
+				end
+				av = nil
+			end
+		end
+		if tg.t == "reg" and not av then
+			anyNew = true
+		else
+			allNew = false
+		end
+	end
+	return allNew, anyNew, nestedNew
+end
+
+function Printer:declareTargets(s, fctx, out, targets, values, valueStr)
+	local names = {}
+	-- v16j: `local success, result = pcall(...)` / `local hit, position = workspace:FindPartOnRay(...)`
+	local multi = #targets > 1 and #values == 1 and multiNames(values[1]) or nil
+	local vars = {}
+	-- v16k fix-f: Luau types the n-th local by the n-th value (a call only its first local); before they exist
+	local fxs = {}
+	for n in targets do
+		fxs[n] = self:fixfInit(values[n], fctx)
+	end
+	for n, tg in targets do
+		names[n] = self:newLocalName(fctx, tg.r, s.pc, #targets == 1 and values[1] or nil, multi and multi[n])
+		vars[n] = fctx:declare(tg.r, names[n])
+		noteWeb(fctx, tg.r, s.pc, #targets == 1 and values[1] or nil)
+		names[n] ..= self:fixfMark(vars[n], fxs[n])
+	end
+	-- v16k read1 (C4, #62): `local a, b` for `local a, b = nil, nil` (marker \17: see the single-target case)
+	local allNil = #values == #targets
+	for _, v in values do
+		if not (v.t == "k" and v.kind == "nil") then
+			allNil = false
+			break
+		end
+	end
+	self:line(out, fctx, "local " .. table.concat(names, ", ") .. " = " .. valueStr .. (allNil and "\17" or ""))
+	self:noteHoistable(fctx, out, vars, values) -- v16k fix_scopes D1: may move before a wrap (case R)
+end
+
 function Printer:assign(s, fctx, out)
 	local targets, values = s.targets, s.values
 	-- v16k fix_wx: later writes, including nested functions, invalidate earlier builtin assumptions.
@@ -18717,58 +18775,9 @@ function Printer:assign(s, fctx, out)
 	else
 		valueStr = self:exprList(values, fctx)
 	end
-	local allNew, anyNew = true, false
-	-- A nested target needs a declaration even though its enclosing variable stays active.
-	-- Keep these target keys separate from the register-keyed `fresh` variables below.
-	local nestedNew = {}
-	for n, tg in targets do
-		local av = tg.t == "reg" and fctx:activeVar(tg.r)
-		if av then
-			local other, nested = false, false
-			if not av.capturedVal then
-				other, nested = otherWeb(fctx, av, tg.r, s.movePcs and s.movePcs[n] or s.pc, s.values)
-			end
-			if av.capturedVal or other then
-				if nested then -- v16k fix_scopes D2b (review R6): a nested new local only hides av in its block
-					nestedNew[tg] = true
-				else
-					av.dead = true
-				end
-				av = nil
-			end
-		end
-		if tg.t == "reg" and not av then
-			anyNew = true
-		else
-			allNew = false
-		end
-	end
+	local allNew, anyNew, nestedNew = Printer.classifyTargets(s, fctx, targets)
 	if allNew then
-		local names = {}
-		-- v16j: `local success, result = pcall(...)` / `local hit, position = workspace:FindPartOnRay(...)`
-		local multi = #targets > 1 and #values == 1 and multiNames(values[1]) or nil
-		local vars = {}
-		-- v16k fix-f: Luau types the n-th local by the n-th value (a call only its first local); before they exist
-		local fxs = {}
-		for n in targets do
-			fxs[n] = self:fixfInit(values[n], fctx)
-		end
-		for n, tg in targets do
-			names[n] = self:newLocalName(fctx, tg.r, s.pc, #targets == 1 and values[1] or nil, multi and multi[n])
-			vars[n] = fctx:declare(tg.r, names[n])
-			noteWeb(fctx, tg.r, s.pc, #targets == 1 and values[1] or nil)
-			names[n] ..= self:fixfMark(vars[n], fxs[n])
-		end
-		-- v16k read1 (C4, #62): `local a, b` for `local a, b = nil, nil` (marker \17: see the single-target case)
-		local allNil = #values == #targets
-		for _, v in values do
-			if not (v.t == "k" and v.kind == "nil") then
-				allNil = false
-				break
-			end
-		end
-		self:line(out, fctx, "local " .. table.concat(names, ", ") .. " = " .. valueStr .. (allNil and "\17" or ""))
-		self:noteHoistable(fctx, out, vars, values) -- v16k fix_scopes D1: may move before a wrap (case R)
+		self:declareTargets(s, fctx, out, targets, values, valueStr)
 		return
 	end
 	local fresh = {} -- v16k read1: the variables declared just below (FuncCtx:activeVar hides a `_` one; RD10)
