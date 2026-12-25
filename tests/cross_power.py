@@ -8,6 +8,7 @@ from harness_r3 import CONFIGS, Decompiler, code_offsets, load_cases, roblox_enc
 
 # #192: restored calls a false BQ4.1 gap used to discard (case -> (call text, count at O2g1/g2, normal and roblox)).
 BQ192_CALLS = {
+    "BQ192_TRAILING_GETTER": ("mirror(", 2),
     "BQ192_SPLIT_INDEX_DISJOINT": ("mirror(", 2),
     "BQ192_ISSUE_MIRROR_METHOD": ("mirror(", 2), "BQ192_ISSUE_MIRROR_LOCAL": ("mirror(", 2),
     "BQ192_ISSUE_PREDICATE": ("mirror(", 1), "BQ192_ASSIGNED_FIELD_FUNCTION": ("scale(", 2),
@@ -23,17 +24,26 @@ def attempt_counter(build):
     anchor = "local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, forceRefusals)\n"
     probe = src.replace(anchor, anchor + "\tDecompiler.attempts = (Decompiler.attempts or 0) + 1\n", 1)
     assert probe != src, "decompileOnce anchor not found in build"
+    consumer = "local function bqConsumes(F, j, held)\n"
+    assert consumer in probe
+    probe = probe.replace(consumer, consumer + """
+    if j.op == OP.CALL then
+        if held[j.a] and held[j.a + 1] and j.b == 2 then Decompiler.heldCall = true end
+        if not held[j.a] and held[j.a + 1] and j.b == 2 and j.c == 0 then Decompiler.openCall = true end
+    end
+""", 1)
     probe_path = Path(".scratch") / "cross_power_attempts.luau"
     probe_path.parent.mkdir(exist_ok=True)
     probe_path.write_text(probe)
     dec = Decompiler(str(probe_path))
-    reset = dec.L.load_chunk("DEC.attempts = 0")
-    count = dec.L.load_chunk("return DEC.attempts")
+    reset = dec.L.load_chunk("DEC.attempts, DEC.heldCall, DEC.openCall = 0, false, false")
+    count = dec.L.load_chunk("return DEC.attempts, DEC.heldCall, DEC.openCall")
 
     def decompile(bc):
         reset()
         ok, text, errors = dec.decompile(bc)
-        return ok, text, errors, int(count()[0])
+        attempts, held, opened = count()
+        return ok, text, errors, int(attempts), held, opened
     return decompile
 
 
@@ -78,13 +88,17 @@ def compare(build):
                     call, count = BQ192_CALLS[name]
                     assert text.count(call) == count + 1, (name, mode, source, text)  # + the definition
                     if mode == "normal":
-                        _, again, _, attempts = counted(data)
+                        _, again, _, attempts, _, _ = counted(data)
                         assert again == text and attempts == 1, (name, source, attempts)
                 # A negative keeps at least one restorable call, so the coverage check runs and refuses: an exemption
                 # or gate that wrongly lets the chunk through takes one attempt.
                 if name.startswith("BQ192_NEG_") and source[0] == 2 and source[1] > 0 and mode == "normal":
-                    attempts = counted(data)[3]
+                    attempts, held, opened = counted(data)[3:]
                     assert attempts == 2, (name, source, attempts)
+                    if name == "BQ192_NEG_CALL_FRAME":
+                        assert held, (name, source, text)
+                    if name == "BQ192_NEG_OPEN_ARGUMENTS":
+                        assert opened, (name, source, text)
                 if name == "DG_BUFFERED_OTHER_RECEIVER" and source[0] == 2 and mode != "forced":
                     assert " = {}" in text, (name, mode, source, text)
                 # Either trace alone would also allow pinning the empty local to O0.
