@@ -50,6 +50,16 @@ jobs:
             fi
           fi
           python bundle/check.py "$reference" .scratch/rebuilt.luau global-names
+      - name: Report function sizes and closure sharing (advisory)
+        continue-on-error: true
+        run: |
+          if [[ -f .scratch/base.luau ]]; then
+            {
+              python bundle/fn_sizes.py --diff .scratch/base.luau .scratch/rebuilt.luau --markdown
+              echo
+              python bundle/closure_audit.py --diff .scratch/base.luau .scratch/rebuilt.luau --markdown
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Check power, upvalue and table traces across optimization levels
         run: python tests/cross_power.py .scratch/rebuilt.luau
 

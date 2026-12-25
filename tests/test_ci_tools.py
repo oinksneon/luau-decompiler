@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+sys.dont_write_bytecode = True
+
 import fuzz_r4
 import fuzz_r5
 import fuzz_r6
@@ -32,6 +34,135 @@ from suite_stats import ledger_counts
 
 TESTS = Path(__file__).resolve().parent
 BUILD = TESTS.parent / "builds/LuauDecompiler_v17_wip.luau"
+
+
+class BundleAudit(unittest.TestCase):
+    def run_tool(self, tool, *args):
+        return subprocess.check_output(
+            [sys.executable, TESTS.parent / "bundle" / (tool + ".py"), *args], text=True)
+
+    def compare(self, tool, base, new, *args):
+        with TemporaryDirectory() as tmp:
+            before, after = Path(tmp) / "before.luau", Path(tmp) / "after.luau"
+            before.write_text(base)
+            after.write_text(new)
+            return self.run_tool(tool, "--diff", before, after, "--markdown", *args)
+
+    def test_nested_sizes(self):
+        base = """do (function(...) --------------------
+-- Opcodes
+local function grow(x)
+    return x
+end
+do (function(...) --------------------
+-- Instruction classification
+local function split(x)
+    x += 1
+    x += 2
+    return x
+end
+print(split(grow(1)))
+end)(...) end end)(...) end
+"""
+        new = base.replace("local function grow(x)", "local y = 2\nlocal function grow(x)\n    x += y")
+        new = new.replace("    x += 1\n    x += 2\n    return x",
+                          "    local function helper()\n        return x + 3\n    end\n    return helper()")
+        output = self.compare("fn_sizes", base, new, "--min", "1")
+        self.assertIn("| bytecode:grow | 2 -> 3 (+1) | 2 -> 3 (+1) |", output)
+        self.assertIn("| analysis:split | 4 -> 5 (+1) | 4 -> 3 (-1) |", output)
+        self.assertIn("| analysis:split > helper | 0 -> 2 (+2) | 0 -> 2 (+2) | added |", output)
+        self.assertIn("| bytecode | 1 -> 2 (+1) |", output)
+
+    def test_callback_sharing(self):
+        base = """local function fmtString(x)
+    local function callback() return 1 end
+    return callback
+end
+return fmtString
+"""
+        new = base.replace("return 1", "x += 1 return x")
+        output = self.compare("closure_audit", base, new)
+        optimized = output.split("Closure sharing (O0g2)")[0]
+        self.assertIn("Closure sharing (O2g1)", optimized)
+        self.assertIn("Potential DUPCLOSURE -> NEWCLOSURE: callback", optimized)
+        self.assertIn("callback nups=1 CAPTURE REF", optimized)
+        self.assertIn("cached callback counts changed", optimized)
+        hoisted = "local function callback() return 1 end\nlocal function fmtString(x) return callback end\nreturn fmtString"
+        output = self.compare("closure_audit", new, hoisted)
+        self.assertIn("NEWCLOSURE decrease", output)
+        self.assertNotIn("Potential", output)
+
+    def test_capture_only_change(self):
+        base = """local function outer(x)
+    local function callback() return x end
+    return callback
+end
+return outer
+"""
+        output = self.compare("closure_audit", base, base.replace("return x", "x += 1 return x"))
+        for config in ("O2g1", "O0g2"):
+            self.assertIn(f"Net non-wrapper delta ({config}): DUP +0, NEW +0.", output)
+        self.assertEqual(output.count("closure captures or target changed | callback nups=1 CAPTURE REF"), 2)
+
+    def test_callback_cache_removed(self):
+        base = """local runsShared
+local function lateCopyHazard()
+    local runs = runsShared
+    if not runs then
+        function runs() return 1 end
+        runsShared = runs
+    end
+    return runs
+end
+return lateCopyHazard
+"""
+        new = """local function lateCopyHazard()
+    local function runs() return 1 end
+    return runs
+end
+return lateCopyHazard
+"""
+        output = self.compare("closure_audit", base, new)
+        unoptimized = output.split("Closure sharing (O0g2)")[1]
+        self.assertIn("| main:lateCopyHazard | 0 -> 0 (+0) | 1 -> 1 (+0) | callback cache removed: runsShared |",
+                      unoptimized)
+
+    def test_extracted_callback(self):
+        base = """local function outer(x)
+    local function callback() return 1 end
+    return callback
+end
+return outer
+"""
+        new = """local function helper(x)
+    local function callback() x += 1 return x end
+    return callback
+end
+local function outer(x, make) return make(x) end
+return outer, helper
+"""
+        output = self.compare("closure_audit", base, new)
+        self.assertEqual(output.count("| main:helper | 0 -> 0 (+0) | 0 -> 1 (+1) | added function with NEWCLOSURE"), 2)
+        optimized, unoptimized = output.split("Net non-wrapper delta (O0g2):")
+        self.assertIn("Potential module-level DUPCLOSURE -> NEWCLOSURE: callback", optimized)
+        self.assertIn("Net non-wrapper delta (O2g1): DUP -1, NEW +1.", optimized)
+        # O0 already uses NEWCLOSURE in outer, so the move is neutral.
+        self.assertIn("DUP +0, NEW +0.", unoptimized)
+        self.assertNotIn("Potential", unoptimized)
+        reverse = self.compare("closure_audit", new, base)
+        self.assertIn("1 -> 0 (-1) | removed function with NEWCLOSURE", reverse)
+        self.assertNotIn("Potential", reverse)
+
+    def test_bundle_self_diff(self):
+        for tool, expected in (("fn_sizes", "No function-size or wrapper-budget changes."),
+                               ("closure_audit", "No closure-sharing changes at O2g1 or O0g2.")):
+            self.assertEqual(self.run_tool(tool, "--diff", BUILD, BUILD).strip(), expected)
+        output = self.run_tool("fn_sizes", BUILD, "--markdown")
+        budgets = output.split("Wrapper budgets (O0g2)")[1]
+        self.assertCountEqual(re.findall(r"^\| (.+?) \| \d+ ", budgets, re.M),
+                              ["(bundle main chunk)", "bytecode", "analysis", "expr", "lifter", "evalorder",
+                               "boolsimp", "valueregions", "deinline", "blocks", "structurer", "naming",
+                               "funcctx", "printer", "driver", "dispatch"])
 
 
 class WorkflowTools(unittest.TestCase):
