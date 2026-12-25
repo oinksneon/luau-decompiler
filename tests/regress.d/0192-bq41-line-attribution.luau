@@ -643,6 +643,22 @@ print(use(setmetatable({}, { __index = note, __mul = note })))
 print(table.concat(log, ","))
 return use
 
+--== BQ192_SPLIT_INDEX_DISJOINT
+-- A later function's field read cannot be the key in get's return.
+local function get(t, k) return t[k] end
+local function mirror(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(t)
+	local a = t.field
+	local p = mirror(a)
+	local q = mirror(p)
+	return p, q
+end
+print(use({ field = 4 }))
+return use, get
+
 --== BQ192_NEG_ALIAS_STORE
 local function keep(v)
 	local w = v * 2
