@@ -20201,7 +20201,7 @@ for op in COND_JUMPS do
 end
 
 -- Non-main [linedefined, sourceEnd] intervals in start order. skip = the nearest earlier interval that reaches this
--- start, so a lookup visits only intervals that contain the line.
+-- start. A lookup still filters visited intervals by iv.e >= line.
 local function bqOwnerIndex(chunk, sourceEnd)
 	local list = {}
 	for id = 0, #chunk.protos do
@@ -20256,7 +20256,7 @@ local function bqOwnersAt(list, line)
 	return owners
 end
 
--- The pc of F's creation in p (false if p does not create it).
+-- All creation sites of F in p, indexed once per caller.
 local function bqCreationPc(p, F)
 	local at = p.bqCreated
 	if not at then
@@ -20266,78 +20266,33 @@ local function bqCreationPc(p, F)
 			if pid then
 				local sites = at[pid]
 				if not sites then
-					sites = { first = pc }
+					sites = {}
 					at[pid] = sites
 				end
-				sites.first = math.min(sites.first, pc)
 				table.insert(sites, pc)
 			end
 		end
 		p.bqCreated = at
 	end
-	local sites = at[F.id]
-	return sites and sites.first or false, sites
+	return at[F.id]
 end
 
--- Bucket a line by the last function header strictly before it. A new header
--- cannot intervene between F's recorded end and its key: a nested function
--- would already contribute to sourceEnd(F). The key can share the next header.
-local function bqHeaderBefore(list, line)
-	local lo, hi = 1, #list + 1
-	while lo < hi do
-		local mid = (lo + hi) // 2
-		if list[mid].s < line then
-			lo = mid + 1
-		else
-			hi = mid
-		end
-	end
-	return lo - 1
-end
-
--- compileExprIndexExpr sets the key's line for GETTABLEKS/N, but not for GETTABLE with local
--- operands. In `return t[\n k]` the key can therefore lie past every recorded line of F.
--- There is no closing-line metadata to bound the gap, even with blank lines before k.
-local function bqSplitIndexStart(list)
-	local starts = {}
-	for _, iv in list do
-		local F, last = iv.owner, iv.e
-		if not F.isvararg then
-			for pc, i in F.origCode do
-				if i.op == OP.GETTABLE and F.lines[pc] == last then
-					local bucket = bqHeaderBefore(list, last + 1)
-					starts[bucket] = math.min(starts[bucket] or last, last)
-					break
-				end
-			end
-		end
-	end
-	return starts
-end
-
-local bqBoundaryExempt, bqHoldsInline
 local bqClosureFlow
 
--- H: instruction i at pc of p cannot be inlined code of owner F when p creates F later (a copy follows its
--- function's definition), or when it builds or stores F's closure (bqClosureFlow). Sharing a line with F proves
--- nothing by itself.
-function bqBoundaryExempt(chunk, p, pc, i, line, F, sourceEnd)
-	local created = bqCreationPc(p, F)
-	if created and pc < created then
-		return true
-	end
+-- H: an earlier inline copy may precede the first materialized closure.
+-- Exempt only the closure's own data flow, never a range of preceding pcs.
+local function bqBoundaryExempt(p, pc, F)
 	return bqClosureFlow(p, F)[pc] == true
 end
 
--- Does F's own code hold an inlined copy of another function (a line outside F, or inside a child's range that the
--- H rule does not exempt)? A copy of such an F can inline differently (e.g. at the depth limit), so its boundary
--- lines prove nothing.
-function bqHoldsInline(chunk, F, sourceEnd)
+-- Check lines outside F's recorded range and non-exempt lines in the child ranges in F.p.
+-- A copy of F can inline differently (e.g. at the depth limit), so such lines prove nothing.
+local function bqHoldsInline(chunk, F, sourceEnd)
 	local holds = F.bqHoldsInline
 	if holds == nil then
 		holds = false
 		local last = sourceEnd(F)
-		for pc, i in F.origCode do
+		for pc in F.origCode do
 			local line = F.lines[pc]
 			if not line or line < F.linedefined or line > last then
 				holds = true
@@ -20348,7 +20303,7 @@ function bqHoldsInline(chunk, F, sourceEnd)
 					local child = chunk.protos[id]
 					local childEnd = child and sourceEnd(child)
 					if not childEnd or (line >= child.linedefined and line <= childEnd
-						and not bqBoundaryExempt(chunk, F, pc, i, line, child, sourceEnd)) then
+						and not bqBoundaryExempt(F, pc, child)) then
 						holds = true
 						break
 					end
@@ -20485,7 +20440,7 @@ function bqClosureFlow(p, F)
 		return flow
 	end
 	flow = {}
-	local _, sites = bqCreationPc(p, F)
+	local sites = bqCreationPc(p, F)
 	if sites then
 		for _, c in sites do
 			local i = p.origCode[c]
@@ -20672,7 +20627,6 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 			return true
 		end
 		chunk.inlineCoverageComplete = function()
-			local splitIndexStart = nil
 			for id = 0, #chunk.protos do
 				local p = chunk.protos[id]
 				if p.failed or not sourceEnd(p) then
@@ -20711,18 +20665,10 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 					if not line or line <= 0 then
 						return false
 					end
-					local owners = ownersOf(line)
-					if i.op == OP.GETTABLEKS or i.op == OP.GETTABLEN then
-						splitIndexStart = splitIndexStart or bqSplitIndexStart(ownerIndex)
-						local start = next(splitIndexStart) and splitIndexStart[bqHeaderBefore(ownerIndex, line)]
-						if start and line > start then
-							return false
-						end
-					end
-					for _, owner in owners do
+					for _, owner in ownersOf(line) do
 						-- Creating a closure is not executing its body. Ancestors are not available for inlining.
 						if not owner.isvararg and not ancestors[owner] and owner ~= created and tails[pc] ~= owner
-							and not bqBoundaryExempt(chunk, p, pc, i, line, owner, sourceEnd) then
+							and not bqBoundaryExempt(p, pc, owner) then
 							chunk.inlineGap = { caller = id, pc = pc, line = line, owner = owner.id }
 							return false
 						end

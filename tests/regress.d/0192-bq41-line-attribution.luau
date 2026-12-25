@@ -659,6 +659,71 @@ end
 print(use({ field = 4 }))
 return use, get
 
+--== BQ192_TRAILING_GETTER
+local function mirror(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(a)
+	local p = mirror(a)
+	local q = mirror(p)
+	return p, q
+end
+local M = { n = 3 }
+local function get(t, k) return t[k] end
+print(use(M.n))
+return use, get
+
+--== BQ192_NEG_SPLIT_INDEX_WIDE
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 3
+end
+local function keep(v)
+	local w = v * 2
+	return w
+end
+local ID = {}
+local function use(x)
+	local p = keep(x)
+	local q = keep(x)
+	local h = x[1] local function f(t, k) return t[
+k] end
+	ID[f] = "f"
+	f(x, 300)
+	f(x, 1.5)
+	f(x, true)
+	return p, q
+end
+print(use(setmetatable({}, { __index = note, __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_SPLIT_ADD_HEADER
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 3
+end
+local function keep(v)
+	local w = v * 2
+	return w
+end
+local ID = {}
+local function use(x)
+	local p = keep(x)
+	local q = keep(x)
+	local h = x[1] local function f(a, b) return a +
+b end
+	ID[f] = "f"
+	f(x, "s")
+	return p, q
+end
+print(use(setmetatable({}, { __index = note, __mul = note, __add = note })))
+print(table.concat(log, ","))
+return use
+
 --== BQ192_NEG_ALIAS_STORE
 local function keep(v)
 	local w = v * 2
@@ -694,7 +759,21 @@ end
 print(use(7))
 return use
 
---== BQ192_CALL_FRAME
+--== BQ192_NEG_CALL_FRAME
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x)
+	local p = keep(x)
+	local q = keep(x)
+	local function f(fn) if fn then return f(nil) end return x end local v = f(f)
+	return p, q, v
+end
+print(use(5))
+return use
+
+--== BQ192_NEG_OPEN_ARGUMENTS
 local function keep(v)
 	local w = v * 2
 	return w + 1
@@ -702,13 +781,13 @@ end
 local function use(x, g)
 	local p = keep(x)
 	local q = keep(x)
-	local function f(fn) return g(fn) end
-	return p, q, f(f)
+	return p, q, (g
+	)(function() return x end)
 end
-print(use(5, type))
+print(use(6, function(fn) return fn(), 8, 9 end))
 return use
 
---== BQ192_OPEN_ARGUMENTS
+--== BQ192_VARARG_LIST
 local function keep(v)
 	local w = v * 2
 	return w + 1
