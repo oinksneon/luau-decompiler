@@ -1837,6 +1837,266 @@ local function recordClosure(p, pc, proto, home)
 	table.insert(p.closureSites, { pc = pc, proto = proto, home = home })
 end
 
+local function scanClosureCaptures(e, A, w, depth)
+	if type(e) ~= "table" or depth > 40 then
+		return
+	end
+	if e.t == "closure" and e.caps then
+		for _, c in e.caps do
+			if c.kind == "reg" and c.ref and c.r >= A then
+				w[c.r] = true
+			end
+		end
+	end
+	for _, v in e do
+		if type(v) == "table" then
+			scanClosureCaptures(v, A, w, depth + 1)
+		end
+	end
+end
+
+local function liftCloseUpvals(self, i, A, p)
+	-- v15: a pending closure that captures a register >= A by reference was created BEFORE this close; it must
+	-- not move past it (the dispatch fallback turns the close into a new box; regress R038)
+	local w = {}
+	-- v16k read1 (survey item 2): a close directly followed by the function's RETURN in the same block only ends
+	-- the captures of a returning function: the structured printer prints nothing for it and the dispatch printer
+	-- does not rebox there (Printer:dispatchBody, regress_r1 R001-R003). When that RETURN consumes every pending
+	-- value (all in its register range), nothing is printed between the close and the return, so no value has to
+	-- be ordered before the close: they fold into the `return` as in the source (`return function() hits += 1
+	-- ... end` printed as `local function fn1 ... return fn1`, `return run(function() ... end)` as table.pack /
+	-- table.unpack)
+	local ret = p.code[i.pc + i.size]
+	local folds = ret and ret.op == OP.RETURN and p.blockOf and p.blockOf[ret.pc] == p.blockOf[i.pc]
+	if folds then
+		local hi = ret.b == 0 and math.huge or ret.a + ret.b - 2
+		for r in self.pending do
+			if r < ret.a or r > hi then
+				folds = false
+				break
+			end
+		end
+	end
+	if not folds then
+		for _, pe in self.pending do
+			scanClosureCaptures(pe.e, A, w, 0)
+		end
+	end
+	-- v16k fix_close: the dispatch printer turns a close that is not directly followed by its return into a new
+	-- box, so every value computed before the CLOSEUPVALS must be evaluated before it (a call printed after the
+	-- rebox updated the old box, a read saw the new one; ledger AW). The structured printer prints nothing for a
+	-- close, so its lift keeps them pending and only flags the close; buildBlocks lifts such a block again with
+	-- closeBarrier for the dispatch printer, which writes them out here in their original order. Only a close
+	-- that covers a register captured by reference somewhere in the function (a box) is reboxed.
+	local close = { t = "close", r = A, pc = i.pc }
+	local nx = self.mode == "main" and p.code[i.pc + i.size]
+	local boxed = false
+	if nx and REF_CAPTURED and not (nx.op == OP.RETURN and p.blockOf and p.blockOf[nx.pc] == p.blockOf[i.pc]) then
+		for r in REF_CAPTURED do
+			if r >= A then
+				boxed = true
+				break
+			end
+		end
+	end
+	if boxed then
+		local list = nil
+		for r, pe in self.pending do
+			if pe.e.t ~= "self" and pe.e.t ~= "method" then
+				list = list or {}
+				table.insert(list, r)
+			end
+		end
+		if list and self.closeBarrier then
+			table.sort(list, function(x, y)
+				return self.pending[x].seq < self.pending[y].seq
+			end)
+			for _, r in list do
+				self:materialize(r)
+			end
+		elseif list then
+			close.pendingValues = true
+		end
+	end
+	self:emit(close, { side = false, writes = w })
+end
+
+local function liftClosure(self, i, A, op, p)
+	-- an unused closure: nothing to print (and printing it would repeat the whole nested function body)
+	-- v16j: retain the exact closure definition, not every web of its register (regress R3B_B1b, RDI04)
+	local bindPc = p.keepClosureDefs and p.keepClosureDefs[i.pc] and i.pc
+	local protoId = op == OP.NEWCLOSURE and p.p[i.d] or p.k[i.d].proto
+	local unusedHome, keepBinding
+	-- v16k fix_k: defUses only lists register reads of this function; while a by-reference capture of A is open
+	-- (a closure created earlier shares the local), that closure reads the value later: the store is not unused.
+	-- Captures by closures that are themselves unused (elided here, never called) do not count (liveOpenAt)
+	if self.mode == "main" and i.defUses and i.defUses[A] and #i.defUses[A] == 0
+		and not bindPc and not liveOpenAt(p, A, i.pc) then
+		-- v16k fix_k: the value is dead, but when A is written later into a cell a closure shares (a closure of
+		-- an earlier loop iteration, or one made after this point), this is where that variable is declared:
+		-- without it the printer declares it at the later store, inside the loop / block (a new local there).
+		-- Bind nil instead of printing the unused function body
+		-- v16k read1 (U1): skip copies of closures: O2 inlining re-creates the nested functions
+		-- of an inlined body in the caller (and unrolling repeats it). At the function's defining site -- the
+		-- lowest function id referencing the prototype: Luau numbers a function after the functions nested in
+		-- it, and an inliner can only follow the local it inlines -- an unused closure is a source function that
+		-- nothing calls (or whose calls were all inlined). Keep it unless another printed copy has its body.
+		local chunk = self.chunk
+		local home = chunk.protoHome
+		if not home then
+			home = {}
+			for id = 0, #chunk.protos do
+				local q = chunk.protos[id]
+				for _, child in q.p do
+					home[child] = home[child] or id
+				end
+				for _, k in q.k do
+					if k.type == "closure" then
+						home[k.proto] = home[k.proto] or id
+					end
+				end
+			end
+			chunk.protoHome = home
+		end
+		-- Children are analyzed first. Don't restore a dead definition as a state machine
+		-- when its calls have already been inlined (R112 BZW12).
+		keepBinding = p.refCaptured and p.refCaptured[A] and laterSharedStore(p, A, i)
+		local child = chunk.protos[protoId]
+		-- With no debug names, avoid restoring an anonymous wrapper whose
+		-- body was inlined here: the caller recreates its nested function.
+		if home[protoId] == p.id and not child.lines and not p.inlinedChildren then
+			local inlined = {}
+			for _, id in p.p do
+				if home[id] ~= p.id then
+					inlined[home[id]] = true
+				end
+			end
+			for _, k in p.k do
+				if k.type == "closure" and home[k.proto] ~= p.id then
+					inlined[home[k.proto]] = true
+				end
+			end
+			p.inlinedChildren = inlined
+		end
+		if home[protoId] ~= p.id or (child.structErrors or 0) > 0
+			or (not child.lines and p.inlinedChildren[protoId]) then
+			if keepBinding then
+				self:set(i, A, K(nil, "nil"))
+			end
+			return
+		end
+		unusedHome = true
+		p.hasUnusedHome = true
+		chunk.hasUnusedHome = true
+	end
+	if self.mode == "main" then
+		recordClosure(p, i.pc, protoId, unusedHome)
+	end
+	local caps = {}
+	local pc = i.pc + i.size
+	while p.code[pc] and p.code[pc].op == OP.CAPTURE do
+		local c = p.code[pc]
+		if c.a == 2 then
+			table.insert(caps, { kind = "up", i = c.b })
+		else
+			table.insert(caps, { kind = "reg", r = c.b, ref = c.a == 1 })
+			if c.a ~= 1 then
+				p.valueCaptured = p.valueCaptured or {}
+				p.valueCaptured[c.b] = true
+			end
+		end
+		pc += 1
+	end
+	-- v16k fix_k (AP): dest = the register the closure is made in (a capture of it is a self-capture)
+	self:set(i, A, { t = "closure", proto = protoId, caps = caps, bindPc = bindPc, dest = A,
+		unusedHome = unusedHome, keepBinding = keepBinding })
+end
+
+local function liftSetList(self, i, A, B, C)
+	local pend = i.ctor and self.pending[A]
+	if pend and pend.ctorBuf then
+		self:materialize(A)
+		pend = nil
+	end
+	local last = C == 0 and i.mr or (B + C - 2)
+	local vals = self:args(B, last)
+	if pend and pend.e.t == "table" then
+		local tbl = pend.e
+		local arrayCount = tbl.arrayCount
+		if not arrayCount then
+			arrayCount = 0
+			for _, it in tbl.items do
+				if it.positional then
+					arrayCount += 1
+				end
+			end
+		end
+		for n, v in vals do
+			local index = i.aux + n - 1
+			if index == arrayCount + 1 then
+				table.insert(tbl.items, { v = v, positional = true, storePc = i.pc })
+				arrayCount += 1
+			else
+				table.insert(tbl.items, { k = K(index, "number"), v = v, storePc = i.pc })
+			end
+			summarize(v, pend.sum, self.known)
+		end
+		tbl.arrayCount = arrayCount
+		pend.depth = math.max(pend.depth or 1, (self.consumedDepth or 0) + 1)
+	else
+		local tbl = self:get(A)
+		local grow = C ~= 0 and self:setlistMayResize(i, i.aux + #vals - 1) -- BT r5 (#8)
+		if C == 0 then
+			-- v16k fix-r4a: `__rt.setlist(t, index, ...)` (a function of the chunk's runtime table: table.move and
+			-- select captured when the chunk starts) instead of an inline function that read the globals table and
+			-- select in this function's environment; an ordinary call, so evalOrder orders its arguments
+			-- (regress R4A_E1, R4A_H1)
+			self.p.rtHelpers = true
+			local args = { tbl, K(i.aux, "number") }
+			for _, v in vals do
+				table.insert(args, v)
+			end
+			local call = { t = "call", fn = { t = "helper", name = "setlist" }, args = args,
+				setlistMulti = { index = i.aux, vals = vals, multret = true } }
+			self:emit({ t = "callstmt", call = call, pc = i.pc })
+		elseif #vals == 1 and not grow then
+			self:emit({ t = "assign", targets = { Index(tbl, K(i.aux, "number")) }, values = vals, pc = i.pc, setlist = true })
+		else
+			local canSplit = not grow
+			if canSplit then
+				-- v11: side-effect-free values that do not read the table can be stored one by one (same result),
+				-- which lets the rejoin pass restore the original constructor shape (regress R010)
+				-- only constants and plain (non-ref-captured) registers: no metamethods, no memory reads
+				-- v12: registers hold already-evaluated values and the table is unreachable until its constructor
+				-- ends, so ref-captured registers are fine too (regress R018)
+				for _, v in vals do
+					if not (v.t == "k" or (v.t == "reg" and v.r ~= A)) then
+						canSplit = false
+						break
+					end
+				end
+			end
+			if canSplit then
+				for n, v in vals do
+					self:emit({ t = "assign", targets = { Index(tbl, K(i.aux + n - 1, "number")) }, values = { v }, pc = i.pc,
+						setlist = true })
+				end
+			else
+				local items = {}
+				for _, v in vals do
+					table.insert(items, { v = v, positional = true })
+				end
+				-- v16k fix-r4a: `__rt.move` = table.move (see materialize; regress R4A_E1)
+				self.p.rtHelpers = true
+				local call = { t = "call", fn = { t = "helper", name = grow and "setlistgrow" or "move" },
+					args = { { t = "table", items = items }, K(1, "number"), K(#vals, "number"), K(i.aux, "number"), tbl },
+					setlistMulti = { index = i.aux, vals = vals, target = tbl } }
+				self:emit({ t = "callstmt", call = call, pc = i.pc })
+			end
+		end
+	end
+end
+
 function Lifter:lift1(i)
 	local op, p = i.op, self.p
 	local A, B, C = i.a, i.b, i.c
@@ -1889,84 +2149,7 @@ function Lifter:lift1(i)
 		local v = self:get(A)
 		self:emit({ t = "assign", targets = { { t = "upval", i = B } }, values = { v }, pc = i.pc })
 	elseif op == OP.CLOSEUPVALS then
-		-- v15: a pending closure that captures a register >= A by reference was created BEFORE this close; it must
-		-- not move past it (the dispatch fallback turns the close into a new box; regress R038)
-		local w = {}
-		-- v16k read1 (survey item 2): a close directly followed by the function's RETURN in the same block only ends
-		-- the captures of a returning function: the structured printer prints nothing for it and the dispatch printer
-		-- does not rebox there (Printer:dispatchBody, regress_r1 R001-R003). When that RETURN consumes every pending
-		-- value (all in its register range), nothing is printed between the close and the return, so no value has to
-		-- be ordered before the close: they fold into the `return` as in the source (`return function() hits += 1
-		-- ... end` printed as `local function fn1 ... return fn1`, `return run(function() ... end)` as table.pack /
-		-- table.unpack)
-		local ret = p.code[i.pc + i.size]
-		local folds = ret and ret.op == OP.RETURN and p.blockOf and p.blockOf[ret.pc] == p.blockOf[i.pc]
-		if folds then
-			local hi = ret.b == 0 and math.huge or ret.a + ret.b - 2
-			for r in self.pending do
-				if r < ret.a or r > hi then
-					folds = false
-					break
-				end
-			end
-		end
-		local function scan(e, depth)
-			if folds or type(e) ~= "table" or depth > 40 then
-				return
-			end
-			if e.t == "closure" and e.caps then
-				for _, c in e.caps do
-					if c.kind == "reg" and c.ref and c.r >= A then
-						w[c.r] = true
-					end
-				end
-			end
-			for _, v in e do
-				if type(v) == "table" then
-					scan(v, depth + 1)
-				end
-			end
-		end
-		for _, pe in self.pending do
-			scan(pe.e, 0)
-		end
-		-- v16k fix_close: the dispatch printer turns a close that is not directly followed by its return into a new
-		-- box, so every value computed before the CLOSEUPVALS must be evaluated before it (a call printed after the
-		-- rebox updated the old box, a read saw the new one; ledger AW). The structured printer prints nothing for a
-		-- close, so its lift keeps them pending and only flags the close; buildBlocks lifts such a block again with
-		-- closeBarrier for the dispatch printer, which writes them out here in their original order. Only a close
-		-- that covers a register captured by reference somewhere in the function (a box) is reboxed.
-		local close = { t = "close", r = A, pc = i.pc }
-		local nx = self.mode == "main" and p.code[i.pc + i.size]
-		local boxed = false
-		if nx and REF_CAPTURED and not (nx.op == OP.RETURN and p.blockOf and p.blockOf[nx.pc] == p.blockOf[i.pc]) then
-			for r in REF_CAPTURED do
-				if r >= A then
-					boxed = true
-					break
-				end
-			end
-		end
-		if boxed then
-			local list = nil
-			for r, pe in self.pending do
-				if pe.e.t ~= "self" and pe.e.t ~= "method" then
-					list = list or {}
-					table.insert(list, r)
-				end
-			end
-			if list and self.closeBarrier then
-				table.sort(list, function(x, y)
-					return self.pending[x].seq < self.pending[y].seq
-				end)
-				for _, r in list do
-					self:materialize(r)
-				end
-			elseif list then
-				close.pendingValues = true
-			end
-		end
-		self:emit(close, { side = false, writes = w })
+		liftCloseUpvals(self, i, A, p)
 	elseif op == OP.GETIMPORT then
 		self:set(i, A, constExpr(p, i.d))
 	elseif op == OP.GETTABLE then
@@ -2049,94 +2232,7 @@ function Lifter:lift1(i)
 			self:emit({ t = "assign", targets = { Index(obj, key) }, values = { v }, pc = i.pc, ctorStop = i.ctorStop })
 		end
 	elseif op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
-		-- an unused closure: nothing to print (and printing it would repeat the whole nested function body)
-		-- v16j: retain the exact closure definition, not every web of its register (regress R3B_B1b, RDI04)
-		local bindPc = p.keepClosureDefs and p.keepClosureDefs[i.pc] and i.pc
-		local protoId = op == OP.NEWCLOSURE and p.p[i.d] or p.k[i.d].proto
-		local unusedHome, keepBinding
-		-- v16k fix_k: defUses only lists register reads of this function; while a by-reference capture of A is open
-		-- (a closure created earlier shares the local), that closure reads the value later: the store is not unused.
-		-- Captures by closures that are themselves unused (elided here, never called) do not count (liveOpenAt)
-		if self.mode == "main" and i.defUses and i.defUses[A] and #i.defUses[A] == 0
-			and not bindPc and not liveOpenAt(p, A, i.pc) then
-			-- v16k fix_k: the value is dead, but when A is written later into a cell a closure shares (a closure of
-			-- an earlier loop iteration, or one made after this point), this is where that variable is declared:
-			-- without it the printer declares it at the later store, inside the loop / block (a new local there).
-			-- Bind nil instead of printing the unused function body
-			-- v16k read1 (U1): skip copies of closures: O2 inlining re-creates the nested functions
-			-- of an inlined body in the caller (and unrolling repeats it). At the function's defining site -- the
-			-- lowest function id referencing the prototype: Luau numbers a function after the functions nested in
-			-- it, and an inliner can only follow the local it inlines -- an unused closure is a source function that
-			-- nothing calls (or whose calls were all inlined). Keep it unless another printed copy has its body.
-			local chunk = self.chunk
-			local home = chunk.protoHome
-			if not home then
-				home = {}
-				for id = 0, #chunk.protos do
-					local q = chunk.protos[id]
-					for _, child in q.p do
-						home[child] = home[child] or id
-					end
-					for _, k in q.k do
-						if k.type == "closure" then
-							home[k.proto] = home[k.proto] or id
-						end
-					end
-				end
-				chunk.protoHome = home
-			end
-			-- Children are analyzed first. Don't restore a dead definition as a state machine
-			-- when its calls have already been inlined (R112 BZW12).
-			keepBinding = p.refCaptured and p.refCaptured[A] and laterSharedStore(p, A, i)
-			local child = chunk.protos[protoId]
-			-- With no debug names, avoid restoring an anonymous wrapper whose
-			-- body was inlined here: the caller recreates its nested function.
-			if home[protoId] == p.id and not child.lines and not p.inlinedChildren then
-				local inlined = {}
-				for _, id in p.p do
-					if home[id] ~= p.id then
-						inlined[home[id]] = true
-					end
-				end
-				for _, k in p.k do
-					if k.type == "closure" and home[k.proto] ~= p.id then
-						inlined[home[k.proto]] = true
-					end
-				end
-				p.inlinedChildren = inlined
-			end
-			if home[protoId] ~= p.id or (child.structErrors or 0) > 0
-				or (not child.lines and p.inlinedChildren[protoId]) then
-				if keepBinding then
-					self:set(i, A, K(nil, "nil"))
-				end
-				return true
-			end
-			unusedHome = true
-			p.hasUnusedHome = true
-			chunk.hasUnusedHome = true
-		end
-		if self.mode == "main" then
-			recordClosure(p, i.pc, protoId, unusedHome)
-		end
-		local caps = {}
-		local pc = i.pc + i.size
-		while p.code[pc] and p.code[pc].op == OP.CAPTURE do
-			local c = p.code[pc]
-			if c.a == 2 then
-				table.insert(caps, { kind = "up", i = c.b })
-			else
-				table.insert(caps, { kind = "reg", r = c.b, ref = c.a == 1 })
-				if c.a ~= 1 then
-					p.valueCaptured = p.valueCaptured or {}
-					p.valueCaptured[c.b] = true
-				end
-			end
-			pc += 1
-		end
-		-- v16k fix_k (AP): dest = the register the closure is made in (a capture of it is a self-capture)
-		self:set(i, A, { t = "closure", proto = protoId, caps = caps, bindPc = bindPc, dest = A,
-			unusedHome = unusedHome, keepBinding = keepBinding })
+		liftClosure(self, i, A, op, p)
 	elseif op == OP.NAMECALL then
 		local obj = self:get(B)
 		local name = p.k[i.aux].value
@@ -2348,84 +2444,7 @@ function Lifter:lift1(i)
 		end
 		self:set(i, A, { t = "table", items = items, templateKeys = templateKeys })
 	elseif op == OP.SETLIST then
-		local pend = i.ctor and self.pending[A]
-		if pend and pend.ctorBuf then
-			self:materialize(A)
-			pend = nil
-		end
-		local last = C == 0 and i.mr or (B + C - 2)
-		local vals = self:args(B, last)
-		if pend and pend.e.t == "table" then
-			local tbl = pend.e
-			local arrayCount = tbl.arrayCount
-			if not arrayCount then
-				arrayCount = 0
-				for _, it in tbl.items do
-					if it.positional then
-						arrayCount += 1
-					end
-				end
-			end
-			for n, v in vals do
-				local index = i.aux + n - 1
-				if index == arrayCount + 1 then
-					table.insert(tbl.items, { v = v, positional = true, storePc = i.pc })
-					arrayCount += 1
-				else
-					table.insert(tbl.items, { k = K(index, "number"), v = v, storePc = i.pc })
-				end
-				summarize(v, pend.sum, self.known)
-			end
-			tbl.arrayCount = arrayCount
-			pend.depth = math.max(pend.depth or 1, (self.consumedDepth or 0) + 1)
-		else
-			local tbl = self:get(A)
-			local grow = C ~= 0 and self:setlistMayResize(i, i.aux + #vals - 1) -- BT r5 (#8)
-			if C == 0 then
-				-- v16k fix-r4a: `__rt.setlist(t, index, ...)` (a function of the chunk's runtime table: table.move and
-				-- select captured when the chunk starts) instead of an inline function that read the globals table and
-				-- select in this function's environment; an ordinary call, so evalOrder orders its arguments
-				-- (regress R4A_E1, R4A_H1)
-				self.p.rtHelpers = true
-				local args = { tbl, K(i.aux, "number") }
-				for _, v in vals do
-					table.insert(args, v)
-				end
-				local call = { t = "call", fn = { t = "helper", name = "setlist" }, args = args,
-					setlistMulti = { index = i.aux, vals = vals, multret = true } }
-				self:emit({ t = "callstmt", call = call, pc = i.pc })
-			elseif #vals == 1 and not grow then
-				self:emit({ t = "assign", targets = { Index(tbl, K(i.aux, "number")) }, values = vals, pc = i.pc, setlist = true })
-			elseif not grow and (function()
-				-- v11: side-effect-free values that do not read the table can be stored one by one (same result),
-				-- which lets the rejoin pass restore the original constructor shape (regress R010)
-				-- only constants and plain (non-ref-captured) registers: no metamethods, no memory reads
-				-- v12: registers hold already-evaluated values and the table is unreachable until its constructor
-				-- ends, so ref-captured registers are fine too (regress R018)
-				for _, v in vals do
-					if not (v.t == "k" or (v.t == "reg" and v.r ~= A)) then
-						return false
-					end
-				end
-				return true
-			end)() then
-				for n, v in vals do
-					self:emit({ t = "assign", targets = { Index(tbl, K(i.aux + n - 1, "number")) }, values = { v }, pc = i.pc,
-						setlist = true })
-				end
-			else
-				local items = {}
-				for _, v in vals do
-					table.insert(items, { v = v, positional = true })
-				end
-				-- v16k fix-r4a: `__rt.move` = table.move (see materialize; regress R4A_E1)
-				self.p.rtHelpers = true
-				local call = { t = "call", fn = { t = "helper", name = grow and "setlistgrow" or "move" },
-					args = { { t = "table", items = items }, K(1, "number"), K(#vals, "number"), K(i.aux, "number"), tbl },
-					setlistMulti = { index = i.aux, vals = vals, target = tbl } }
-				self:emit({ t = "callstmt", call = call, pc = i.pc })
-			end
-		end
+		liftSetList(self, i, A, B, C)
 	elseif op == OP.GETVARARGS then
 		if B == 0 then
 			self:set(i, A, { t = "vararg", multret = true })
