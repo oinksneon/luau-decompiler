@@ -1088,6 +1088,104 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 		end
 		return out
 	end findOrderViolationsShared = findOrderViolations end -- v16k modsplit: cache the callback (module wrappers lose DUPCLOSURE sharing)
+	-- v16k read2: preserve a complete constructor on the first order retry (N). It has no
+	-- allocation-time seq: only its children point to it. Internal violations still retry a
+	-- child once the constructor is already materialized, so this cannot stall convergence.
+	local function orderFailure(s, v, vo)
+		local outer = vo and s.L.seqInfo[vo]
+		local i = outer and p.code[outer.pc]
+		if i and (i.op == OP.NEWTABLE or i.op == OP.DUPTABLE) and i.ctorEnd
+			and not s.noInline[outer.pc .. ":" .. outer.r] then
+			return outer
+		end
+		return s.L.seqInfo[v] or outer
+	end
+	local function record(s)
+		return s.snaps and { stmts = s.L.stmts, seqInfo = s.L.seqInfo, all = s.all, snaps = s.snaps } or nil
+	end
+	-- v16k fix_close: a batch attempt (see the caller) lifts the block from its start and checks the statements as
+	-- check does, but from the first violating statement on it goes on: it also takes every later violating
+	-- statement whose order-list values are all newer (seq) than every value of the statements since that first
+	-- one -- writing out the values chosen before it (each at its own position, with the older pending values it
+	-- orders) cannot change such a statement. Each taken statement adds every late value of its order list
+	-- (findOrderViolations). The round ends at the first other violating statement (lateStop): the lift stops
+	-- there. -> false when the round ends
+	local function batchStmt(s, ol, v)
+		if not s.found then
+			if not v then
+				table.move(ol, 1, #ol, #s.all + 1, s.all)
+				return true
+			end
+			s.found = true
+		elseif v then
+			for _, e in ol do
+				if e.seq <= s.lateMax then
+					s.lateStop = true
+					return false
+				end
+			end
+		end
+		if v then
+			for _, w in findOrderViolations(ol) do
+				table.insert(s.late, w)
+			end
+		end
+		for _, e in ol do
+			if e.seq > s.lateMax then
+				s.lateMax = e.seq
+			end
+		end
+		return true
+	end
+	-- v16k fix_close: the late values of a batch attempt as seqInfo entries ({ pc, r }: the caller's noInline keys)
+	local function lateInfo(s, ws)
+		local bads = {}
+		for _, w in ws do
+			local info = orderFailure(s, w[1], w[2])
+			if info then
+				table.insert(bads, info)
+			end
+		end
+		return bads
+	end
+	local function check(s)
+		local stmts = s.L.stmts
+		for n = s.checked + 1, #stmts do
+			Lifter.csMaybe = nil -- v16k fix_k (CS v8)
+			local ol = stmtOrder(stmts[n])
+			local v, vo = findOrderViolation(ol)
+			if s.batch and (v or not Lifter.csMaybe or s.found) then
+				if not batchStmt(s, ol, v) then
+					break
+				end
+				continue
+			end
+			-- v16k fix_k (CS): the order the printed statement has once O2 inlining turns shared upvalues into
+			-- registers and drops calls between builtin arguments (late leaves); both orders must agree
+			if not v and Lifter.csLate and Lifter.csMaybe then -- v16k fix_k (CS v8): only with a candidate leaf
+				table.clear(Lifter.csLateLeaves) -- v16k fix_k (CS v5)
+				Lifter.csLateMode = true
+				local ol2 = stmtOrder(stmts[n])
+				Lifter.csLateMode = nil
+				-- v16k fix_k (CS v5): only inversions of moved leaves against calls
+				if next(Lifter.csLateLeaves) ~= nil then
+					v, vo = Lifter.findLateViolation(ol2)
+					table.clear(Lifter.csLateLeaves)
+				end
+			end
+			if v then
+				if s.batch then
+					table.insert(s.late, { v, vo })
+					s.found, s.lateStop = true, true
+					break
+				end
+				s.found, s.fv, s.fvo = true, v, vo
+				break
+			end
+			table.move(ol, 1, #ol, #s.all + 1, s.all)
+		end
+		s.checked = #stmts
+	end
 	local function liftBlock(b, noInline, strictOrder, from, barrier, batch)
 		CUR_BLOCK = b -- v16k fix_k (AK)
 		local L = Lifter.new(chunk, p, "main")
@@ -1101,18 +1199,6 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 			end
 			return inlinable(i, r, L.pending)
 		end
-		-- v16k read2: preserve a complete constructor on the first order retry (N). It has no
-		-- allocation-time seq: only its children point to it. Internal violations still retry a
-		-- child once the constructor is already materialized, so this cannot stall convergence.
-		local function orderFailure(v, vo)
-			local outer = vo and L.seqInfo[vo]
-			local i = outer and p.code[outer.pc]
-			if i and (i.op == OP.NEWTABLE or i.op == OP.DUPTABLE) and i.ctorEnd
-				and not noInline[outer.pc .. ":" .. outer.r] then
-				return outer
-			end
-			return L.seqInfo[v] or outer
-		end
 		local term = b.term
 		local insns = b.insns
 		if #blocks == 1 and not from and not strictOrder then
@@ -1124,9 +1210,15 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 				end
 			end
 		end
-		local all, checked, found, fv, fvo = {}, 0, false, nil, nil
-		local late, lateMax, lateStop = {}, -math.huge, false -- v16k fix_close: batch attempts (batchStmt)
+		local all = {}
+		local late = {} -- v16k fix_close: batch attempts (batchStmt)
 		local snaps, k0 = from and {} or nil, 1
+		local s = {
+			L = L, noInline = noInline, batch = batch,
+			all = all, late = late, snaps = snaps,
+			checked = 0, found = false, fv = nil, fvo = nil,
+			lateMax = -math.huge, lateStop = false,
+		}
 		if type(from) == "table" then
 			local R, m = from.rec, from.m
 			local q = R.snaps[m]
@@ -1143,98 +1235,12 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 				L.failed = q.x.failed
 			end
 			table.move(R.all, 1, q.nall, 1, all)
-			checked = q.n
+			s.checked = q.n
 			table.move(R.snaps, 1, m - 1, 1, snaps)
-		end
-		local function record()
-			return snaps and { stmts = L.stmts, seqInfo = L.seqInfo, all = all, snaps = snaps } or nil
-		end
-		-- v16k fix_close: a batch attempt (see the caller) lifts the block from its start and checks the statements as
-		-- check does, but from the first violating statement on it goes on: it also takes every later violating
-		-- statement whose order-list values are all newer (seq) than every value of the statements since that first
-		-- one -- writing out the values chosen before it (each at its own position, with the older pending values it
-		-- orders) cannot change such a statement. Each taken statement adds every late value of its order list
-		-- (findOrderViolations). The round ends at the first other violating statement (lateStop): the lift stops
-		-- there. -> false when the round ends
-		local function batchStmt(ol, v)
-			if not found then
-				if not v then
-					table.move(ol, 1, #ol, #all + 1, all)
-					return true
-				end
-				found = true
-			elseif v then
-				for _, e in ol do
-					if e.seq <= lateMax then
-						lateStop = true
-						return false
-					end
-				end
-			end
-			if v then
-				for _, w in findOrderViolations(ol) do
-					table.insert(late, w)
-				end
-			end
-			for _, e in ol do
-				if e.seq > lateMax then
-					lateMax = e.seq
-				end
-			end
-			return true
-		end
-		-- v16k fix_close: the late values of a batch attempt as seqInfo entries ({ pc, r }: the caller's noInline keys)
-		local function lateInfo(ws)
-			local bads = {}
-			for _, w in ws do
-				local info = orderFailure(w[1], w[2])
-				if info then
-					table.insert(bads, info)
-				end
-			end
-			return bads
-		end
-		local function check()
-			local stmts = L.stmts
-			for n = checked + 1, #stmts do
-				Lifter.csMaybe = nil -- v16k fix_k (CS v8)
-				local ol = stmtOrder(stmts[n])
-				local v, vo = findOrderViolation(ol)
-				if batch and (v or not Lifter.csMaybe or found) then
-					if not batchStmt(ol, v) then
-						break
-					end
-					continue
-				end
-				-- v16k fix_k (CS): the order the printed statement has once O2 inlining turns shared upvalues into
-				-- registers and drops calls between builtin arguments (late leaves); both orders must agree
-				if not v and Lifter.csLate and Lifter.csMaybe then -- v16k fix_k (CS v8): only with a candidate leaf
-					table.clear(Lifter.csLateLeaves) -- v16k fix_k (CS v5)
-					Lifter.csLateMode = true
-					local ol2 = stmtOrder(stmts[n])
-					Lifter.csLateMode = nil
-					-- v16k fix_k (CS v5): only inversions of moved leaves against calls
-					if next(Lifter.csLateLeaves) ~= nil then
-						v, vo = Lifter.findLateViolation(ol2)
-						table.clear(Lifter.csLateLeaves)
-					end
-				end
-				if v then
-					if batch then
-						table.insert(late, { v, vo })
-						found, lateStop = true, true
-						break
-					end
-					found, fv, fvo = true, v, vo
-					break
-				end
-				table.move(ol, 1, #ol, #all + 1, all)
-			end
-			checked = #stmts
 		end
 		for k = k0, #insns do
 			local i = insns[k]
-			local quiet = snaps and not found and next(L.pending) == nil
+			local quiet = snaps and not s.found and next(L.pending) == nil
 			if quiet then
 				for key in L do
 					if not RESUME_STATE[key] then
@@ -1255,21 +1261,21 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 				if not L:lift(i) then
 					L:emit({ t = "comment", text = "unsupported opcode " .. tostring(OPNAMES[i.op] or i.op), pc = i.pc })
 				end
-				if not found or (batch and not lateStop) then -- v16k fix_close: a batch attempt checks on (batchStmt)
-					check()
-					if lateStop then
-						return nil, lateInfo(late)
+				if not s.found or (batch and not s.lateStop) then -- v16k fix_close: a batch attempt checks on (batchStmt)
+					check(s)
+					if s.lateStop then
+						return nil, lateInfo(s, late)
 					end
-					if found and not strictOrder and not batch then
+					if s.found and not strictOrder and not batch then
 						local final = true
 						for _, pe in L.pending do
-							if pe.seq == fv or pe.seq == fvo then
+							if pe.seq == s.fv or pe.seq == s.fvo then
 								final = false
 								break
 							end
 						end
 						if final then
-							return nil, orderFailure(fv, fvo), record()
+							return nil, orderFailure(s, s.fv, s.fvo), record(s)
 						end
 					end
 				end
@@ -1327,14 +1333,14 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 		-- values it consumed: `c *= f(1); c, a = f(2), c + a` at -O0 wrote `local v1 = f(2)` before
 		-- `a = c * f(1) + a` (fuzz_r3b B8; regress_names2 RN010-RN013)
 		-- v16k perf: statements are checked as they are pushed (see above); here the ones pushed since
-		if not found or (batch and not lateStop) then -- v16k fix_close: (batchStmt)
-			check()
+		if not s.found or (batch and not s.lateStop) then -- v16k fix_close: (batchStmt)
+			check(s)
 		end
-		if found then
+		if s.found then
 			if batch then -- v16k fix_close
-				return nil, lateInfo(late)
+				return nil, lateInfo(s, late)
 			end
-			return nil, orderFailure(fv, fvo), record()
+			return nil, orderFailure(s, s.fv, s.fvo), record(s)
 		end
 		local list = {}
 		Lifter.csMaybe = nil -- v16k fix_k (CS v8)
@@ -1361,18 +1367,18 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 				if #violations == 0 then
 					table.insert(violations, { v, vo })
 				end
-				return nil, lateInfo(violations)
+				return nil, lateInfo(s, violations)
 			end
-			return nil, orderFailure(v, vo), record()
+			return nil, orderFailure(s, v, vo), record(s)
 		end
 		table.move(list, 1, #list, #all + 1, all)
 		v, vo = findOrderViolation(all)
 		if v then
 			if batch then -- v16k fix_close
-				return nil, lateInfo(findOrderViolations(all))
+				return nil, lateInfo(s, findOrderViolations(all))
 			end
 			-- (the next attempt copies `all` only up to a quiescent point, never the header's part appended here)
-			return nil, orderFailure(v, vo), record()
+			return nil, orderFailure(s, v, vo), record(s)
 		end
 		return res
 	end
