@@ -1985,6 +1985,18 @@ local function f(guard)
 end
 print(f(1), f(-1), f(0))
 
+--== RD_survey_SV12_interpolated_string_tail_argument
+-- survey PAREN_simple: an interpolated string as the last argument keeps the single-result parentheses of the
+-- string.format call it compiles to (`log("x", (`...`))`), although the interpolated form always truncates
+-- Scoped to O0g2/O1g2/O2g2 because g0/g1 rename parameter `n` to `arg1` (the `(`n=` absent check holds across all 9).
+--@ configs: O0g2 O1g2 O2g2
+--@ present: print("id", `n={n}`)
+--@ absent: (`n=
+local function show(n)
+	print("id", `n={n}`)
+end
+show(3)
+
 --== S020_SR1_18_ctor_in_nested_loop_keeps_name
 -- read1 backlog RDB1: a debug local that starts after a constructor's item stores / a closure's CAPTUREs (or AT
 -- a `local function`'s closure) keeps its source name when the register held another variable (probe BLP09_nested_while_ctor,

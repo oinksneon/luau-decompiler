@@ -94,6 +94,10 @@ function Printer:fixfLibWrite(target)
 end
 
 function Printer:singleResultBoundary(e, text)
+	if e.t == "call" and e.method and string.sub(text, 1, 1) == "`" then
+		-- An interpolated string printed by Printer:interp always yields one string (#230).
+		return text
+	end
 	local path = singleResultPath(e)
 	if not path then
 		return "(" .. text .. ")"

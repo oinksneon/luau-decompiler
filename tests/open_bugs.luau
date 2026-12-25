@@ -10816,16 +10816,6 @@ local function bump(value, step, a, b)
 end
 print(bump(1, nil, 2, nil), bump(1, 5, 2, 3))
 
---== RD_survey_SV12_interpolated_string_tail_argument
--- survey PAREN_simple: an interpolated string as the last argument keeps the single-result parentheses of the
--- string.format call it compiles to (`log("x", (`...`))`), although the interpolated form always truncates
---@ present: print("id", `n={n}`)
---@ absent: (`n=
-local function show(n)
-	print("id", `n={n}`)
-end
-show(3)
-
 --== RD_survey_SV13_forward_declared_local_without_nil
 -- survey LOCAL_nil_init: `local fib` prints as `local fib = nil`
 -- Style checks: SR1_38_local_without_nil_initializer in style.luau.
