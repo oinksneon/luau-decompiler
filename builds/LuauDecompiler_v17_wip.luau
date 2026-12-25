@@ -20277,11 +20277,22 @@ local function bqCreationPc(p, F)
 	return at[F.id]
 end
 
-local bqClosureFlow
+local bqClosureFlow, bqLeafKind
 
 -- H: an earlier inline copy may precede the first materialized closure.
--- Exempt only the closure's own data flow, never a range of preceding pcs.
+-- compileExprTable sets the next field's line before flushing its array chunk.
+-- Require the next closure to be stored directly in that same table.
 local function bqBoundaryExempt(p, pc, F)
+	local i = p.origCode[pc]
+	if i.op == OP.SETLIST and i.c > 1 and p.lines[pc] == F.linedefined then
+		local c = p.origCode[pc + i.size]
+		local store = c and p.origCode[c.pc + c.size]
+		if F.nups == 0 and c and store and store.op == OP.SETTABLEKS and store.b == i.a and store.a == c.a
+			and (c.op == OP.NEWCLOSURE and p.p[c.d] == F.id
+				or c.op == OP.DUPCLOSURE and p.k[c.d] and p.k[c.d].proto == F.id) and bqLeafKind(F) then
+			return true
+		end
+	end
 	return bqClosureFlow(p, F)[pc] == true
 end
 
@@ -20320,7 +20331,7 @@ end
 
 -- A single-return leaf F: "plain" = straight-line BQ_LEAF code then RETURN of one value, "compare" = that code ending
 -- in compare, LOADB T,0,1, LOADB T,1,0, RETURN T; false = anything else (calls, other branches, stores, closures).
-local function bqLeafKind(F)
+function bqLeafKind(F)
 	local kind = F.bqLeaf
 	if kind == nil then
 		kind = false

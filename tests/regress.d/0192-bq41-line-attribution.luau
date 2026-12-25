@@ -767,8 +767,10 @@ end
 local function use(x)
 	local p = keep(x)
 	local q = keep(x)
-	local function f(fn) if fn then return f(nil) end return x end local v = f(f)
-	return p, q, v
+	-- Reassignment keeps the self-argument call in bytecode instead of specializing it away.
+	local function f(fn) return type(fn) end local v = f(f)
+	f = keep
+	return p, q, v, f == keep
 end
 print(use(5))
 return use
