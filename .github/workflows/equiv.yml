@@ -270,6 +270,11 @@ jobs:
         env:
           K: ${{ matrix.shard }}
         run: |
+          if [[ "$TESTS" == tests/layout192.py ]]; then
+            # Probe only (#192 layout enumerator): BASE is pinned in the branch; exit 1 on a HEAD-only failure.
+            python -u tests/layout192.py run ./builds/layout_base_05f600b.luau "./$NEW" "$K/2" | tee "triage-$K.txt"
+            exit "${PIPESTATUS[0]}"
+          fi
           if [[ "$TESTS" == tests/all.luau ]]; then
             python tests/suite_files.py > tests/all.luau
           fi
