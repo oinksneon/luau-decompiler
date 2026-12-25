@@ -1772,7 +1772,7 @@ local beginsParamCallShared function deinline(chunk, p) -- v16k modsplit: cache 
 						c.outer.X.keepClosureDefs[c.outer.pc] = c.outer.r
 					end
 					-- v16k deinline2 BQ: print-time checks refuse only sites whose actual binding/body is unsafe.
-					local site = { caller = p.id, pc = qs, endpc = m.E } -- v16k deinline2 BQ4.1: original-code coverage.
+					local site = { caller = p.id, pc = qs, endpc = m.E, callee = c.P.id, target = m.T } -- #192 callee/target; v16k deinline2 BQ4.1: original-code coverage.
 					chunk.inlineUsers[c.P.id] = chunk.inlineUsers[c.P.id] or {}
 					table.insert(chunk.inlineUsers[c.P.id], site)
 					chunk.inlineCallers[p.id] = chunk.inlineCallers[p.id] or {}
