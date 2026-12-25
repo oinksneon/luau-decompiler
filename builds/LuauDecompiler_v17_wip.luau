@@ -1065,6 +1065,59 @@ local function nestedRecords(p, leaders, first)
 	return last.pc
 end
 
+-- DUPTABLE template key -> number of occurrences (a missing template has none)
+local function ctorTemplateCounts(p, i)
+	local tmplKeys = {}
+	local tk = p.k[i.d]
+	if tk and tk.keys then
+		for _, kidx in tk.keys do
+			local kk = p.k[kidx]
+			if kk then
+				-- v16k read2: DUPTABLE length includes duplicate keys and determines capacity (R1).
+				tmplKeys[kk.value] = (tmplKeys[kk.value] or 0) + 1
+			end
+		end
+	end
+	return tmplKeys
+end
+
+local function ctorInArray(i, hasPositional, j)
+	return i.op == OP.NEWTABLE and not hasPositional and j.op == OP.SETTABLEN and j.c + 1 <= (i.aux or 0)
+end
+
+-- Clears the keyed items of a NEWTABLE constructor whose [k] items are not the predicted array part.
+local function ctorValidateArray(p, i, r)
+	local na, nh, ordered = 0, 0, true
+	local q = i.pc + i.size
+	while q <= i.ctorEnd do
+		local j = p.code[q]
+		if j.ctor and j.b == r then
+			if j.op == OP.SETTABLEN then
+				na += 1
+				if j.c + 1 ~= na then
+					ordered = false
+				end
+			elseif j.op == OP.SETTABLEKS then
+				nh += 1
+			elseif j.op == OP.SETTABLE then
+				ordered = false
+			end
+		end
+		q += j.size
+	end
+	if na > 0 and (not ordered or na ~= i.aux or encHash(nh) ~= i.b) then
+		q = i.pc + i.size
+		while q <= i.ctorEnd do
+			local j = p.code[q]
+			if j.b == r and (j.op == OP.SETTABLEN or j.op == OP.SETTABLEKS or j.op == OP.SETTABLE) then
+				j.ctor = nil
+			end
+			q += j.size
+		end
+		i.ctorEnd = nil
+	end
+end
+
 local function markConstructors(p, leaders)
 	local nestedEnd = -1
 	for i in eachInsn(p) do
@@ -1086,26 +1139,13 @@ local function markConstructors(p, leaders)
 			-- v10: a keyed store is a constructor entry only if the constructor's declared shape still has room for
 			-- it (NEWTABLE: encoded hash size; DUPTABLE: key present in the template). Otherwise folding it would
 			-- change the table's allocation and thus #t for tables with holes (regress_r1 R004).
-			local tmplKeys = nil
+			local tmplKeys = i.op == OP.DUPTABLE and ctorTemplateCounts(p, i) or nil
 			local regConst = {} -- register -> string constant loaded into it during this scan
 			local closureName = {} -- register -> debug name of the function created into it
 			-- v16k fix_62127 (BU): number constants loaded during this scan (O0 loads every constructor key with LOADK),
 			-- the string keys of the items so far, the [k] items seen, and whether the items so far are only records and
 			-- the keys 1, 2, .. in order (the shape Luau's O1+ compiler sizes as array part + records)
 			local regNum, ctorKeys, idxSeen, seqIdx, otherItem = {}, {}, 0, 0, false
-			if i.op == OP.DUPTABLE then
-				tmplKeys = {}
-				local tk = p.k[i.d]
-				if tk and tk.keys then
-					for _, kidx in tk.keys do
-						local kk = p.k[kidx]
-						if kk then
-							-- v16k read2: DUPTABLE length includes duplicate keys and determines capacity (R1).
-							tmplKeys[kk.value] = (tmplKeys[kk.value] or 0) + 1
-						end
-					end
-				end
-			end
 			-- v12: [k] stores with k inside the declared array size were predicted into the array part by the
 			-- compiler (O1+: leading [1], [2], .. keys); they use no hash slot (regress R016)
 			-- (only for constructors without positional items: with positional items the compiler sizes the array
@@ -1128,9 +1168,6 @@ local function markConstructors(p, leaders)
 			-- Only numeric keys can advance idxSeen or seqIdx. Decide before the
 			-- scan so records preceding the first numeric key are still tracked.
 			local trackOverwrite = i.op == OP.NEWTABLE and mayHaveNumericKey and not hasPositional
-			local function inArray(j)
-				return i.op == OP.NEWTABLE and not hasPositional and j.op == OP.SETTABLEN and (j.c + 1) <= (i.aux or 0)
-			end
 			-- v16k fix_62127 (BU): `t.k = v` overwriting a key the literal already has stays a statement (it is not folded
 			-- as a duplicate key) when the literal's size depends on the O level -- no positional items and the keys
 			-- [1], [2], .. in order: Luau's O1+ compiler sizes those into the array part (NEWTABLE aux), O0 hashes them
@@ -1162,7 +1199,7 @@ local function markConstructors(p, leaders)
 					key = kk and kk.type == "string" and kk.value or nil
 				elseif j.op == OP.SETTABLEN then
 					num = j.c + 1
-					if inArray(j) then
+					if ctorInArray(i, hasPositional, j) then
 						idxSeen += 1
 					end
 				else
@@ -1181,7 +1218,7 @@ local function markConstructors(p, leaders)
 				end
 			end
 			local function fitsKeyed(j)
-				if inArray(j) then
+				if ctorInArray(i, hasPositional, j) then
 					return true
 				end
 				if i.op == OP.NEWTABLE then
@@ -1273,7 +1310,7 @@ local function markConstructors(p, leaders)
 						table.insert(named.marked, j)
 					end
 					-- v11: [n] = v entries occupy the constructor's hash part as well (regress R007)
-					if not inArray(j) then
+					if not ctorInArray(i, hasPositional, j) then
 						hashSeen += 1
 					end
 					if trackOverwrite then noteItem(j) end
@@ -1302,7 +1339,7 @@ local function markConstructors(p, leaders)
 					if named then
 						table.insert(named.marked, j)
 					end
-					if not inArray(j) then
+					if not ctorInArray(i, hasPositional, j) then
 						hashSeen += 1
 					end
 					if trackOverwrite then noteItem(j) end
@@ -1358,35 +1395,7 @@ local function markConstructors(p, leaders)
 			-- duplicates or a short prefix turn them into hash entries. Keep uncertain stores as statements
 			-- so the empty constructor can preserve both capacities with nil padding (regress CTOR_A01/A07).
 			if i.op == OP.NEWTABLE and not hasPositional and (i.aux or 0) > 0 and i.ctorEnd then
-				local na, nh, ordered = 0, 0, true
-				local q = i.pc + i.size
-				while q <= i.ctorEnd do
-					local j = p.code[q]
-					if j.ctor and j.b == r then
-						if j.op == OP.SETTABLEN then
-							na += 1
-							if j.c + 1 ~= na then
-								ordered = false
-							end
-						elseif j.op == OP.SETTABLEKS then
-							nh += 1
-						elseif j.op == OP.SETTABLE then
-							ordered = false
-						end
-					end
-					q += j.size
-				end
-				if na > 0 and (not ordered or na ~= i.aux or encHash(nh) ~= i.b) then
-					q = i.pc + i.size
-					while q <= i.ctorEnd do
-						local j = p.code[q]
-						if j.b == r and (j.op == OP.SETTABLEN or j.op == OP.SETTABLEKS or j.op == OP.SETTABLE) then
-							j.ctor = nil
-						end
-						q += j.size
-					end
-					i.ctorEnd = nil
-				end
+				ctorValidateArray(p, i, r)
 			end
 		end
 	end
