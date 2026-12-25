@@ -9038,6 +9038,69 @@ local function liveLocvar(p, r, pc)
 	end
 	return best
 end
+-- Among locals that have started, only the latest end matters for existence.
+local function hasLiveLocvar(p, r, pc)
+	local rec = locvarsOf(p, r, true)
+	local n = rec.from(pc + 1) - 1
+	return n > 0 and pc < rec.maxEnd[n]
+end
+
+local function addPrep(preps, r, pc, target)
+	local rec = preps[r]
+	if not rec then
+		rec = { starts = {}, maxTarget = {} }
+		preps[r] = rec
+	end
+	local n = #rec.starts + 1
+	rec.starts[n] = pc
+	rec.maxTarget[n] = math.max(rec.maxTarget[n - 1] or target, target)
+end
+local function prepBefore(x, y)
+	return x.pc < y.pc
+end
+local function indexPreps(p)
+	local ordered = {}
+	for _, i in p.code do
+		local op = i.op
+		if not i.dead and (op == OP.FORNPREP or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT) then
+			table.insert(ordered, i)
+		end
+	end
+	table.sort(ordered, prepBefore)
+	local preps = {}
+	for _, i in ordered do
+		local t = jumpTarget(i)
+		if t then
+			addPrep(preps, i.a, i.pc, t)
+			addPrep(preps, i.a + 1, i.pc, t)
+			-- A numeric loop keeps its hidden index here when the body writes the visible variable.
+			addPrep(preps, i.a + 2, i.pc, t)
+			-- Generic loops reserve two result slots even when only the key has a debug local.
+			if i.op ~= OP.FORNPREP then
+				addPrep(preps, i.a + 4, i.pc, t)
+			end
+		end
+	end
+	return preps
+end
+local function hasPrepAt(preps, r, pc)
+	local rec = preps[r]
+	if not rec then
+		return false
+	end
+	local starts = rec.starts
+	local lo, hi = 1, #starts + 1
+	while lo < hi do
+		local mid = (lo + hi) // 2
+		if starts[mid] <= pc then
+			lo = mid + 1
+		else
+			hi = mid
+		end
+	end
+	-- Unlike a debug local, a loop covers its target pc too.
+	return lo > 1 and pc <= rec.maxTarget[lo - 1]
+end
 -- v16j: debug locals of an O2-inlined function body start inside an expression of the caller: a register below
 -- them holds a temporary (no live debug local, no for-loop control register). Their assignments are still folded
 -- like temporaries, so an inlined body stays as compact as before
@@ -9046,40 +9109,22 @@ local function inlinedLocvar(p, lv)
 	if not cache then
 		cache = {}
 		p.inlinedLvCache = cache
-		local preps = {}
-		for _, i in p.code do
-			local op = i.op
-			if not i.dead and (op == OP.FORNPREP or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT) then
-				table.insert(preps, i)
-			end
-		end
-		p.inlinedLvPreps = preps
 	end
 	local v = cache[lv]
 	if v == nil then
+		if lv.reg == 0 then
+			cache[lv] = false
+			return false
+		end
+		local preps = p.inlinedLvPreps
+		if not preps then
+			preps = indexPreps(p)
+			p.inlinedLvPreps = preps
+		end
 		local pc = lv.startpc
-		local covered = {}
-		for _, o in p.locvars do
-			if o.startpc <= pc and pc < o.endpc then
-				covered[o.reg] = true
-			end
-		end
-		for _, i in p.inlinedLvPreps do
-			local t = jumpTarget(i)
-			if t and i.pc <= pc and pc <= t then
-				covered[i.a] = true
-				covered[i.a + 1] = true
-				-- A numeric loop keeps its hidden index here when the body writes the visible variable.
-				covered[i.a + 2] = true
-				-- Generic loops reserve two result slots even when only the key has a debug local.
-				if i.op ~= OP.FORNPREP then
-					covered[i.a + 4] = true
-				end
-			end
-		end
 		v = false
 		for q = 0, lv.reg - 1 do
-			if not covered[q] then
+			if not hasLiveLocvar(p, q, pc) and not hasPrepAt(preps, q, pc) then
 				v = true
 				break
 			end
