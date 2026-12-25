@@ -1617,6 +1617,221 @@ local function bqInlineTail(chunk, p, site, sourceEnd, tails)
 	end
 end
 
+-- v16k deinline2 BQ4.1: unmatched/specialized inline bodies also make a partially restored chunk unsafe.
+local function installInlineCoverage(chunk)
+	local parents, byLine, ancestorCache = {}, {}, {}
+	local function sourceEnd(p)
+		if p.diMaxLine ~= nil then
+			return p.diMaxLine
+		end
+		p.diMaxLine = false
+		if not p.lines then
+			return false
+		end
+		local last = p.linedefined
+		for _, line in p.lines do
+			last = math.max(last, line)
+		end
+		for _, id in p.p do
+			local child = chunk.protos[id]
+			local bound = child and sourceEnd(child)
+			if not bound then
+				return false
+			end
+			last = math.max(last, bound)
+		end
+		p.diMaxLine = last
+		return last
+	end
+	for id = 0, #chunk.protos do
+		for _, child in chunk.protos[id].p do
+			parents[child] = parents[child] or {}
+			table.insert(parents[child], chunk.protos[id])
+		end
+	end
+	local function ancestorsOf(p)
+		local ancestors = ancestorCache[p]
+		if not ancestors then
+			local stack = { p }
+			ancestors = { [p] = true }
+			while #stack > 0 do
+				local child = table.remove(stack)
+				for _, parent in parents[child.id] or EMPTY_LIST do
+					if not ancestors[parent] then
+						ancestors[parent] = true
+						table.insert(stack, parent)
+					end
+				end
+			end
+			ancestorCache[p] = ancestors
+		end
+		return ancestors
+	end
+	local ownerIndex = nil
+	local function ownersOf(line)
+		local owners = byLine[line]
+		if not owners then
+			ownerIndex = ownerIndex or bqOwnerIndex(chunk, sourceEnd) -- #192: was a scan of every proto per line
+			owners = bqOwnersAt(ownerIndex, line)
+			byLine[line] = owners
+		end
+		return owners
+	end
+	-- v16k deinline2 R17: only this function's own text can witness its identity, never an inner inline body.
+	chunk.inlineOwnLine = function(p, line)
+		local last = sourceEnd(p)
+		if not last or line < p.linedefined or line > last then
+			return false
+		end
+		local ancestors = ancestorsOf(p)
+		for _, owner in ownersOf(line) do
+			if not ancestors[owner] then
+				return false
+			end
+		end
+		return true
+	end
+	chunk.inlineCoverageComplete = function()
+		for id = 0, #chunk.protos do
+			local p = chunk.protos[id]
+			if p.failed or not sourceEnd(p) then
+				return false
+			end
+		end
+		for id = 0, #chunk.protos do
+			local p = chunk.protos[id]
+			local ancestors, covered, tails = ancestorsOf(p), {}, {}
+			for _, site in chunk.inlineCallers[id] or EMPTY_LIST do
+				for pc = site.pc, site.endpc - 1 do
+					covered[pc] = true
+				end
+				bqInlineTail(chunk, p, site, sourceEnd, tails) -- #192 T: the consumer after an inline body
+			end
+			local created, createdReg = nil, nil
+			for pc = 0, p.sizecode - 1 do
+				local i = p.origCode[pc]
+				if not i then
+					continue
+				end
+				if i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE then
+					local pid = i.op == OP.NEWCLOSURE and p.p[i.d] or (p.k[i.d] and p.k[i.d].proto)
+					created = pid and chunk.protos[pid]
+					createdReg = i.a
+				elseif i.op == OP.SETGLOBAL and created and i.a == createdReg then
+					-- v16k deinline2: naming the just-created global closure still does not execute its body.
+				elseif i.op ~= OP.CAPTURE then
+					created, createdReg = nil, nil
+				end
+				-- An inline return never emits RETURN, and vararg functions cannot be inlined.
+				if covered[pc] or i.op == OP.RETURN or i.op == OP.PREPVARARGS then
+					continue
+				end
+				local line = p.lines[pc]
+				if not line or line <= 0 then
+					return false
+				end
+				for _, owner in ownersOf(line) do
+					-- Creating a closure is not executing its body. Ancestors are not available for inlining.
+					if not owner.isvararg and not ancestors[owner] and owner ~= created and tails[pc] ~= owner
+						and not bqBoundaryExempt(p, pc, owner) then
+						chunk.inlineGap = { caller = id, pc = pc, line = line, owner = owner.id }
+						return false
+					end
+				end
+			end
+		end
+		return true
+	end
+end
+
+-- upvalue u of a function -> the local function it refers to (closure of a register written exactly once)
+local function indexClosureCreators(chunk)
+	local creators = {} -- child proto -> list of { parent, pc, caps }
+	local wcount = {}
+	-- v16k perf: X -> register -> pcs of X's NEWCLOSURE / DUPCLOSURE instructions writing it (see upFunc)
+	local closuresOf = {}
+	for id = 0, #chunk.protos do
+		local X = chunk.protos[id]
+		local wc = {}
+		for pc, i in X.code do
+			-- v16j perf: counted without building rawRW's lists
+			countWrites(i, wc)
+			if i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE then
+				local byReg = closuresOf[X]
+				if not byReg then
+					byReg = {}
+					closuresOf[X] = byReg
+				end
+				local l = byReg[i.a]
+				if not l then
+					l = {}
+					byReg[i.a] = l
+				end
+				table.insert(l, pc)
+				local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
+				if pid then
+					local caps = {}
+					local x = pc + i.size
+					while X.code[x] and X.code[x].op == OP.CAPTURE do
+						table.insert(caps, X.code[x])
+						x += 1
+					end
+					creators[pid] = creators[pid] or {}
+					-- v16j: keep the creation site with its unique creator (regress RDI06, RDI10)
+					table.insert(creators[pid], { X = X, pc = pc, caps = caps })
+				end
+			end
+		end
+		wcount[X] = wc
+	end
+	local idOf = {}
+	for id = 0, #chunk.protos do
+		idOf[chunk.protos[id]] = id
+	end
+	return creators, wcount, closuresOf, idOf
+end
+
+local function installUpFunc(chunk, creators, wcount, closuresOf, idOf)
+	local function upFunc(Q, u, depth)
+		depth = depth or 0
+		local cr = creators[idOf[Q]]
+		if depth > 8 or not cr or #cr ~= 1 then
+			return nil
+		end
+		local X, cap = cr[1].X, cr[1].caps[u + 1]
+		if not cap then
+			return nil
+		end
+		if cap.a == 2 then
+			return upFunc(X, cap.b, depth + 1)
+		end
+		local r = cap.b
+		if wcount[X][r] ~= 1 then
+			return nil
+		end
+		-- v16k perf: only the entries of X.code at the pcs indexed above instead of all of X.code. Entries are
+		-- only ever replaced by pseudo instructions (op -1) or, when analyzeProto restarts from p.origCode, by a
+		-- clone of the instruction that was at the same pc when the index was built (origCode is snapshotted just
+		-- before), and operands never change: so the closures writing r in X.code are exactly the current
+		-- entries at those pcs that are still closures writing r. r is written once (wcount), so there is at most
+		-- one such pc and the iteration order does not matter; the conditions are tested as before.
+		for _, cpc in (closuresOf[X] and closuresOf[X][r]) or EMPTY_LIST do
+			local i = X.code[cpc]
+			-- v16j: a real capture must also refer to the immutable closure available at creation,
+			-- not one replaced via an upvalue (regress RDI18_mutable_candidate_also_captured).
+			if i and (i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE) and i.a == r
+				and keepsValueFrom(X, i.pc, r) and dominatesCreation(X, i.pc, cr[1].pc) then
+				local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
+				return pid and chunk.protos[pid]
+			end
+		end
+		return nil
+	end
+	chunk.upFunc = function(Q, u)
+		return upFunc(Q, u, 0)
+	end
+end
+
 -- v16j: a print-time scope failure retries from bytecode with only the unsafe outer call sites disabled.
 -- No placeholder from that attempt is returned (regress RDI11_definition_outside_printed_scope).
 local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, forceRefusals)
@@ -1664,213 +1879,11 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 		end
 	end
 	-- v16k deinline2 BQ4.1: unmatched/specialized inline bodies also make a partially restored chunk unsafe.
-	do
-		local parents, byLine, ancestorCache = {}, {}, {}
-		local function sourceEnd(p)
-			if p.diMaxLine ~= nil then
-				return p.diMaxLine
-			end
-			p.diMaxLine = false
-			if not p.lines then
-				return false
-			end
-			local last = p.linedefined
-			for _, line in p.lines do
-				last = math.max(last, line)
-			end
-			for _, id in p.p do
-				local child = chunk.protos[id]
-				local bound = child and sourceEnd(child)
-				if not bound then
-					return false
-				end
-				last = math.max(last, bound)
-			end
-			p.diMaxLine = last
-			return last
-		end
-		for id = 0, #chunk.protos do
-			for _, child in chunk.protos[id].p do
-				parents[child] = parents[child] or {}
-				table.insert(parents[child], chunk.protos[id])
-			end
-		end
-		local function ancestorsOf(p)
-			local ancestors = ancestorCache[p]
-			if not ancestors then
-				local stack = { p }
-				ancestors = { [p] = true }
-				while #stack > 0 do
-					local child = table.remove(stack)
-					for _, parent in parents[child.id] or EMPTY_LIST do
-						if not ancestors[parent] then
-							ancestors[parent] = true
-							table.insert(stack, parent)
-						end
-					end
-				end
-				ancestorCache[p] = ancestors
-			end
-			return ancestors
-		end
-		local ownerIndex = nil
-		local function ownersOf(line)
-			local owners = byLine[line]
-			if not owners then
-				ownerIndex = ownerIndex or bqOwnerIndex(chunk, sourceEnd) -- #192: was a scan of every proto per line
-				owners = bqOwnersAt(ownerIndex, line)
-				byLine[line] = owners
-			end
-			return owners
-		end
-		-- v16k deinline2 R17: only this function's own text can witness its identity, never an inner inline body.
-		chunk.inlineOwnLine = function(p, line)
-			local last = sourceEnd(p)
-			if not last or line < p.linedefined or line > last then
-				return false
-			end
-			local ancestors = ancestorsOf(p)
-			for _, owner in ownersOf(line) do
-				if not ancestors[owner] then
-					return false
-				end
-			end
-			return true
-		end
-		chunk.inlineCoverageComplete = function()
-			for id = 0, #chunk.protos do
-				local p = chunk.protos[id]
-				if p.failed or not sourceEnd(p) then
-					return false
-				end
-			end
-			for id = 0, #chunk.protos do
-				local p = chunk.protos[id]
-				local ancestors, covered, tails = ancestorsOf(p), {}, {}
-				for _, site in chunk.inlineCallers[id] or EMPTY_LIST do
-					for pc = site.pc, site.endpc - 1 do
-						covered[pc] = true
-					end
-					bqInlineTail(chunk, p, site, sourceEnd, tails) -- #192 T: the consumer after an inline body
-				end
-				local created, createdReg = nil, nil
-				for pc = 0, p.sizecode - 1 do
-					local i = p.origCode[pc]
-					if not i then
-						continue
-					end
-					if i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE then
-						local pid = i.op == OP.NEWCLOSURE and p.p[i.d] or (p.k[i.d] and p.k[i.d].proto)
-						created = pid and chunk.protos[pid]
-						createdReg = i.a
-					elseif i.op == OP.SETGLOBAL and created and i.a == createdReg then
-						-- v16k deinline2: naming the just-created global closure still does not execute its body.
-					elseif i.op ~= OP.CAPTURE then
-						created, createdReg = nil, nil
-					end
-					-- An inline return never emits RETURN, and vararg functions cannot be inlined.
-					if covered[pc] or i.op == OP.RETURN or i.op == OP.PREPVARARGS then
-						continue
-					end
-					local line = p.lines[pc]
-					if not line or line <= 0 then
-						return false
-					end
-					for _, owner in ownersOf(line) do
-						-- Creating a closure is not executing its body. Ancestors are not available for inlining.
-						if not owner.isvararg and not ancestors[owner] and owner ~= created and tails[pc] ~= owner
-							and not bqBoundaryExempt(p, pc, owner) then
-							chunk.inlineGap = { caller = id, pc = pc, line = line, owner = owner.id }
-							return false
-						end
-					end
-				end
-			end
-			return true
-		end
-	end
+	installInlineCoverage(chunk)
 	-- upvalue u of a function -> the local function it refers to (closure of a register written exactly once)
 	do
-		local creators = {} -- child proto -> list of { parent, pc, caps }
-		local wcount = {}
-		-- v16k perf: X -> register -> pcs of X's NEWCLOSURE / DUPCLOSURE instructions writing it (see upFunc)
-		local closuresOf = {}
-		for id = 0, #chunk.protos do
-			local X = chunk.protos[id]
-			local wc = {}
-			for pc, i in X.code do
-				-- v16j perf: counted without building rawRW's lists
-				countWrites(i, wc)
-				if i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE then
-					local byReg = closuresOf[X]
-					if not byReg then
-						byReg = {}
-						closuresOf[X] = byReg
-					end
-					local l = byReg[i.a]
-					if not l then
-						l = {}
-						byReg[i.a] = l
-					end
-					table.insert(l, pc)
-					local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
-					if pid then
-						local caps = {}
-						local x = pc + i.size
-						while X.code[x] and X.code[x].op == OP.CAPTURE do
-							table.insert(caps, X.code[x])
-							x += 1
-						end
-						creators[pid] = creators[pid] or {}
-						-- v16j: keep the creation site with its unique creator (regress RDI06, RDI10)
-						table.insert(creators[pid], { X = X, pc = pc, caps = caps })
-					end
-				end
-			end
-			wcount[X] = wc
-		end
-		local idOf = {}
-		for id = 0, #chunk.protos do
-			idOf[chunk.protos[id]] = id
-		end
-		local function upFunc(Q, u, depth)
-			depth = depth or 0
-			local cr = creators[idOf[Q]]
-			if depth > 8 or not cr or #cr ~= 1 then
-				return nil
-			end
-			local X, cap = cr[1].X, cr[1].caps[u + 1]
-			if not cap then
-				return nil
-			end
-			if cap.a == 2 then
-				return upFunc(X, cap.b, depth + 1)
-			end
-			local r = cap.b
-			if wcount[X][r] ~= 1 then
-				return nil
-			end
-			-- v16k perf: only the entries of X.code at the pcs indexed above instead of all of X.code. Entries are
-			-- only ever replaced by pseudo instructions (op -1) or, when analyzeProto restarts from p.origCode, by a
-			-- clone of the instruction that was at the same pc when the index was built (origCode is snapshotted just
-			-- before), and operands never change: so the closures writing r in X.code are exactly the current
-			-- entries at those pcs that are still closures writing r. r is written once (wcount), so there is at most
-			-- one such pc and the iteration order does not matter; the conditions are tested as before.
-			for _, cpc in (closuresOf[X] and closuresOf[X][r]) or EMPTY_LIST do
-				local i = X.code[cpc]
-				-- v16j: a real capture must also refer to the immutable closure available at creation,
-				-- not one replaced via an upvalue (regress RDI18_mutable_candidate_also_captured).
-				if i and (i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE) and i.a == r
-					and keepsValueFrom(X, i.pc, r) and dominatesCreation(X, i.pc, cr[1].pc) then
-					local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
-					return pid and chunk.protos[pid]
-				end
-			end
-			return nil
-		end
-		chunk.upFunc = function(Q, u)
-			return upFunc(Q, u, 0)
-		end
+		local creators, wcount, closuresOf, idOf = indexClosureCreators(chunk)
+		installUpFunc(chunk, creators, wcount, closuresOf, idOf)
 		-- v16k deinline2: identify the cell/value captured at a unique creation site, through UPVAL captures.
 		local captureSources, captureViews, captureMaps = {}, {}, {}
 		local function captureSource(Q, u, depth)
