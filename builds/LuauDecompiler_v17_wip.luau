@@ -21977,6 +21977,177 @@ local function installOuterFuncs(chunk, creators, idOf)
 	end
 end
 
+local function reservePrintedGlobals(chunk, printer, options)
+	printer.globals = collectGlobals(chunk)
+	-- v16k read1: globals that only the decompiler's own code references (not the bytecode) must not be hidden by a
+	-- debug-named local either (a `local table` / `local select` / `local vector` kept its name and captured them):
+	-- the multret emulation's table.pack / table.unpack and the SETLIST emulation's table.move / select (Lifter),
+	-- options.vectorCtor's root for vector constants (Printer:expr), the error(...) stub of a function that could not
+	-- be decompiled (Printer:functionBody); the dispatch fallback's names are reserved below (regress RR1_03-RR1_05)
+	printer.globals.table = true
+	printer.globals.select = true
+	local vroot = string.match(options.vectorCtor or "Vector3.new", "^[A-Za-z_][A-Za-z0-9_]*")
+	local rtBlocked = {}
+	for id = 0, #chunk.protos do
+		local p = chunk.protos[id]
+		if p.nups >= 200 and p ~= chunk.main then
+			rtBlocked[p] = true
+		end
+		if p.failed then
+			printer.globals.error = true
+		end
+		for _, k in p.k or EMPTY_LIST do
+			if vroot and k.type == "vector" then
+				printer.globals[vroot] = true
+			end
+		end
+	end
+	-- v16k read1: a global whose name is no identifier is printed `_G["name"]` (Printer:expr), a reference to the
+	-- global `_G` the bytecode does not make (crafted bytecode only; out/regress_crafted_g.py)
+	local quoted = false
+	for name in printer.globals do
+		if not isIdent(name) then
+			quoted = true
+		end
+	end
+	if quoted then
+		printer.globals._G = true
+	end
+	-- v16j: the state-machine fallback emulates loops with these globals: no printed local may hide them
+	-- (only when some function will be printed that way, so other output is unchanged; regress RD001-RD005)
+	if options.dispatchFallback ~= false then
+		for id = 0, #chunk.protos do
+			local p = chunk.protos[id]
+			if not p.failed and ((p.structErrors or 0) > 0 or options.forceDispatch) then
+				local loops = false
+				for i in eachInsn(p) do
+					if i.op == OP.FORNPREP or i.op == OP.FORGPREP or i.op == OP.FORGPREP_NEXT or i.op == OP.FORGPREP_INEXT then
+						loops = true
+						break
+					end
+				end
+				if loops then
+					-- DK2: exact function names may otherwise shadow type / typeof in dispatch loop checks.
+					for _, n in { "tonumber", "getmetatable", "setmetatable", "rawget", "pcall", "error", "coroutine", "table",
+						"type", "typeof" } do
+						printer.globals[n] = true
+					end
+					break
+				end
+			end
+		end
+	end
+	return rtBlocked
+end
+
+local function planRuntimeTable(chunk, printer, options, outerSkip, rtBlocked)
+	-- v16k fix-r4a: the runtime table of the printed helpers (Printer:rtRef) is needed when the analysis created a
+	-- helper (p.rtHelpers) or a function with a pairs / ipairs form (FORGPREP_NEXT / _INEXT: its type check) will be
+	-- printed as a state machine (a single-entry generic `for` is a native loop there and needs none). Its name is
+	-- reserved (no printed local can hide it) and it is declared in the main function's top scope (counted against
+	-- the local limit when blocks are wrapped)
+	local needRt = outerSkip.needRt == true and not outerSkip.noRt -- v16k fix-r4a R3b (below)
+	-- v16k fix-r4a R3: Luau allows 200 upvalues; a function that uses the runtime table captures it, and so does every
+	-- enclosing function up to the main one. A function on whose path (itself or an enclosing function, not the main
+	-- one) a function already has 200 cannot: it prints the base forms (Printer:rtRef; regress R4A_R3_*)
+	local blockedUse = false
+	-- v16k fix-r4a R3b: Luau also allows 200 active locals per function, and the runtime table is a local of the main
+	-- function for its whole body. A chunk whose printed main function needed exactly one local too many with it is
+	-- printed again (outerSkip.noRt, below) with R3's base forms in every function (regress R282_*)
+	if outerSkip.noRt then
+		for id = 0, #chunk.protos do
+			rtBlocked[chunk.protos[id]] = true
+		end
+	elseif next(rtBlocked) then
+		-- Shared children keep the highest-id parent. The parser requires child < parent, so a
+		-- descending pass propagates each parent's final decision without walking back to main.
+		local parentOf = {}
+		for id = 0, #chunk.protos do
+			for _, cid in chunk.protos[id].p do
+				parentOf[cid] = chunk.protos[id]
+			end
+		end
+		for id = #chunk.protos, 0, -1 do
+			local p = chunk.protos[id]
+			if p ~= chunk.main and rtBlocked[parentOf[id]] then
+				rtBlocked[p] = true
+			end
+		end
+	end
+	printer.rtBlocked = rtBlocked
+	for id = 0, #chunk.protos do
+		local p = chunk.protos[id]
+		local uses = p.rtHelpers
+		if not uses and (rtBlocked[p] or not needRt) and options.dispatchFallback ~= false and not p.failed
+			and ((p.structErrors or 0) > 0 or options.forceDispatch) then
+			for i in eachInsn(p) do
+				if i.op == OP.FORGPREP_NEXT or i.op == OP.FORGPREP_INEXT then
+					uses = true
+					break
+				end
+			end
+		end
+		if uses and rtBlocked[p] then
+			blockedUse = true
+		elseif uses then
+			needRt = true
+		end
+	end
+	if blockedUse or needRt then
+		-- v16k fix-r4a R1/R3: the fallback lookups name these globals (Printer:rtRef): no printed local may hide them
+		for _, name in { "table", "select", "type", "typeof", "error" } do
+			printer.globals[name] = true
+		end
+	end
+	return needRt
+end
+
+local function hasTailGuard(list)
+	for _, st in list do
+		if (st.t == "if" and st.guard) or (st.thenB and hasTailGuard(st.thenB)) or (st.elseB and hasTailGuard(st.elseB))
+			or (type(st.body) == "table" and hasTailGuard(st.body))
+		then
+			return true
+		end
+	end
+	return false
+end
+
+local function outputHeader(chunk, options, printer, clock0)
+	local structErrors = 0
+	for id = 0, #chunk.protos do
+		local pr = chunk.protos[id]
+		if not pr.usedDispatch then
+			structErrors += pr.structErrors or 0
+		end
+	end
+	Decompiler.lastErrorCount = printer.errors + structErrors
+	local ms = (os.clock() - clock0) * 1000
+	Decompiler.lastInfo = {
+		ms = ms,
+		trailingBytes = chunk.trailingBytes,
+		opcodeKey = chunk.robloxEncoded and ROBLOX_OPCODE_KEY or nil,
+		detection = chunk.detection,
+		warnings = Decompiler.lastErrorCount,
+	}
+	local header = ""
+	if options.header ~= false then
+		header = ("-- Decompiled in %.1f ms\n"):format(ms)
+		header ..= ("-- Decompiled with LuauDecompiler (bytecode v%d, %d functions, %d warnings)\n"):format(
+			chunk.version, #chunk.protos + 1, Decompiler.lastErrorCount)
+		if chunk.robloxEncoded then
+			header ..= "-- Roblox client opcode encoding detected (opcodeKey = 227)\n"
+		elseif chunk.detection == "ambiguous" then
+			header ..= "-- note: opcode encoding ambiguous; decoded as plain (pass opcodeKey = 227 to override)\n"
+		end
+	end
+	-- v11: ignored input is never silent, even with header = false (a short parse of corrupt input looks like this)
+	if chunk.trailingBytes and chunk.trailingBytes > 0 then
+		header ..= ("-- note: %d trailing bytes after the chunk were ignored\n"):format(chunk.trailingBytes)
+	end
+	return header
+end
+
 -- v16j: a print-time scope failure retries from bytecode with only the unsafe outer call sites disabled.
 -- No placeholder from that attempt is returned (regress RDI11_definition_outside_printed_scope).
 local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, forceRefusals)
@@ -22051,123 +22222,8 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 		pruneUnusedHomes(chunk, options)
 	end
 	local printer = Printer.new(chunk, options)
-	printer.globals = collectGlobals(chunk)
-	-- v16k read1: globals that only the decompiler's own code references (not the bytecode) must not be hidden by a
-	-- debug-named local either (a `local table` / `local select` / `local vector` kept its name and captured them):
-	-- the multret emulation's table.pack / table.unpack and the SETLIST emulation's table.move / select (Lifter),
-	-- options.vectorCtor's root for vector constants (Printer:expr), the error(...) stub of a function that could not
-	-- be decompiled (Printer:functionBody); the dispatch fallback's names are reserved below (regress RR1_03-RR1_05)
-	printer.globals.table = true
-	printer.globals.select = true
-	local vroot = string.match(options.vectorCtor or "Vector3.new", "^[A-Za-z_][A-Za-z0-9_]*")
-	local rtBlocked = {}
-	for id = 0, #chunk.protos do
-		local p = chunk.protos[id]
-		if p.nups >= 200 and p ~= chunk.main then
-			rtBlocked[p] = true
-		end
-		if p.failed then
-			printer.globals.error = true
-		end
-		for _, k in p.k or EMPTY_LIST do
-			if vroot and k.type == "vector" then
-				printer.globals[vroot] = true
-			end
-		end
-	end
-	-- v16k read1: a global whose name is no identifier is printed `_G["name"]` (Printer:expr), a reference to the
-	-- global `_G` the bytecode does not make (crafted bytecode only; out/regress_crafted_g.py)
-	local quoted = false
-	for name in printer.globals do
-		if not isIdent(name) then
-			quoted = true
-		end
-	end
-	if quoted then
-		printer.globals._G = true
-	end
-	-- v16j: the state-machine fallback emulates loops with these globals: no printed local may hide them
-	-- (only when some function will be printed that way, so other output is unchanged; regress RD001-RD005)
-	if options.dispatchFallback ~= false then
-		for id = 0, #chunk.protos do
-			local p = chunk.protos[id]
-			if not p.failed and ((p.structErrors or 0) > 0 or options.forceDispatch) then
-				local loops = false
-				for i in eachInsn(p) do
-					if i.op == OP.FORNPREP or i.op == OP.FORGPREP or i.op == OP.FORGPREP_NEXT or i.op == OP.FORGPREP_INEXT then
-						loops = true
-						break
-					end
-				end
-				if loops then
-					-- DK2: exact function names may otherwise shadow type / typeof in dispatch loop checks.
-					for _, n in { "tonumber", "getmetatable", "setmetatable", "rawget", "pcall", "error", "coroutine", "table",
-						"type", "typeof" } do
-						printer.globals[n] = true
-					end
-					break
-				end
-			end
-		end
-	end
-	-- v16k fix-r4a: the runtime table of the printed helpers (Printer:rtRef) is needed when the analysis created a
-	-- helper (p.rtHelpers) or a function with a pairs / ipairs form (FORGPREP_NEXT / _INEXT: its type check) will be
-	-- printed as a state machine (a single-entry generic `for` is a native loop there and needs none). Its name is
-	-- reserved (no printed local can hide it) and it is declared in the main function's top scope (counted against
-	-- the local limit when blocks are wrapped)
-	local needRt = outerSkip.needRt == true and not outerSkip.noRt -- v16k fix-r4a R3b (below)
-	-- v16k fix-r4a R3: Luau allows 200 upvalues; a function that uses the runtime table captures it, and so does every
-	-- enclosing function up to the main one. A function on whose path (itself or an enclosing function, not the main
-	-- one) a function already has 200 cannot: it prints the base forms (Printer:rtRef; regress R4A_R3_*)
-	local blockedUse = false
-	-- v16k fix-r4a R3b: Luau also allows 200 active locals per function, and the runtime table is a local of the main
-	-- function for its whole body. A chunk whose printed main function needed exactly one local too many with it is
-	-- printed again (outerSkip.noRt, below) with R3's base forms in every function (regress R282_*)
-	if outerSkip.noRt then
-		for id = 0, #chunk.protos do
-			rtBlocked[chunk.protos[id]] = true
-		end
-	elseif next(rtBlocked) then
-		-- Shared children keep the highest-id parent. The parser requires child < parent, so a
-		-- descending pass propagates each parent's final decision without walking back to main.
-		local parentOf = {}
-		for id = 0, #chunk.protos do
-			for _, cid in chunk.protos[id].p do
-				parentOf[cid] = chunk.protos[id]
-			end
-		end
-		for id = #chunk.protos, 0, -1 do
-			local p = chunk.protos[id]
-			if p ~= chunk.main and rtBlocked[parentOf[id]] then
-				rtBlocked[p] = true
-			end
-		end
-	end
-	printer.rtBlocked = rtBlocked
-	for id = 0, #chunk.protos do
-		local p = chunk.protos[id]
-		local uses = p.rtHelpers
-		if not uses and (rtBlocked[p] or not needRt) and options.dispatchFallback ~= false and not p.failed
-			and ((p.structErrors or 0) > 0 or options.forceDispatch) then
-			for i in eachInsn(p) do
-				if i.op == OP.FORGPREP_NEXT or i.op == OP.FORGPREP_INEXT then
-					uses = true
-					break
-				end
-			end
-		end
-		if uses and rtBlocked[p] then
-			blockedUse = true
-		elseif uses then
-			needRt = true
-		end
-	end
-	if blockedUse or needRt then
-		-- v16k fix-r4a R1/R3: the fallback lookups name these globals (Printer:rtRef): no printed local may hide them
-		for _, name in { "table", "select", "type", "typeof", "error" } do
-			printer.globals[name] = true
-		end
-	end
+	local rtBlocked = reservePrintedGlobals(chunk, printer, options)
+	local needRt = planRuntimeTable(chunk, printer, options, outerSkip, rtBlocked)
 	local fctx = FuncCtx.new(printer, chunk.main, nil, {})
 	fctx:pushScope()
 	local rtVar = nil -- v16k fix-r4a R3b
@@ -22210,21 +22266,11 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 		return nil
 	end
 	if printer.overLimit then
-		local function hasGuard(list)
-			for _, st in list do
-				if (st.t == "if" and st.guard) or (st.thenB and hasGuard(st.thenB)) or (st.elseB and hasGuard(st.elseB))
-					or (type(st.body) == "table" and hasGuard(st.body))
-				then
-					return true
-				end
-			end
-			return false
-		end
 		local again = false
 		for id in printer.overLimit do
 			local p = chunk.protos[id]
 			if p and p.ast and not (outerSkip.noTailGuards and outerSkip.noTailGuards[id])
-				and not (outerSkip.tailGuardsKept and outerSkip.tailGuardsKept[id]) and hasGuard(p.ast)
+				and not (outerSkip.tailGuardsKept and outerSkip.tailGuardsKept[id]) and hasTailGuard(p.ast)
 			then
 				outerSkip.noTailGuards = outerSkip.noTailGuards or {}
 				outerSkip.noTailGuards[id] = true
@@ -22261,38 +22307,7 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 		body = prelude .. body
 	end
 	body = printer:nilDeclResolve(body) -- v16k read1 (C4 k-line port, #62): `local x = nil` -> `local x` after planning
-	local structErrors = 0
-	for id = 0, #chunk.protos do
-		local pr = chunk.protos[id]
-		if not pr.usedDispatch then
-			structErrors += pr.structErrors or 0
-		end
-	end
-	Decompiler.lastErrorCount = printer.errors + structErrors
-	local ms = (os.clock() - clock0) * 1000
-	Decompiler.lastInfo = {
-		ms = ms,
-		trailingBytes = chunk.trailingBytes,
-		opcodeKey = chunk.robloxEncoded and ROBLOX_OPCODE_KEY or nil,
-		detection = chunk.detection,
-		warnings = Decompiler.lastErrorCount,
-	}
-	local header = ""
-	if options.header ~= false then
-		header = ("-- Decompiled in %.1f ms\n"):format(ms)
-		header ..= ("-- Decompiled with LuauDecompiler (bytecode v%d, %d functions, %d warnings)\n"):format(
-			chunk.version, #chunk.protos + 1, Decompiler.lastErrorCount)
-		if chunk.robloxEncoded then
-			header ..= "-- Roblox client opcode encoding detected (opcodeKey = 227)\n"
-		elseif chunk.detection == "ambiguous" then
-			header ..= "-- note: opcode encoding ambiguous; decoded as plain (pass opcodeKey = 227 to override)\n"
-		end
-	end
-	-- v11: ignored input is never silent, even with header = false (a short parse of corrupt input looks like this)
-	if chunk.trailingBytes and chunk.trailingBytes > 0 then
-		header ..= ("-- note: %d trailing bytes after the chunk were ignored\n"):format(chunk.trailingBytes)
-	end
-	return header .. body
+	return outputHeader(chunk, options, printer, clock0) .. body
 end
 
 -- v16k fix_p (rollback): clone the retry data graph without adding a chunk-level binding.
