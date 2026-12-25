@@ -11864,6 +11864,24 @@ function Structurer:siblingTail(out, b, ch, ft, other, e, ctx)
 	return e
 end
 
+local function pureTest(c)
+	if c.t == "un" and c.op == "not" then
+		return pureTest(c.e)
+	elseif c.t == "bin" and (c.op == "and" or c.op == "or") then
+		return pureTest(c.l) and pureTest(c.r)
+	end
+	return c.t == "reg" or c.t == "k"
+end
+
+-- Both outcomes continue at target. A folded `picked and false or true`
+-- needs no test of picked, but even a comparison can run a metamethod.
+function Structurer:emitTest(out, ch, target, pc)
+	local cond = self:chainCond(ch, target)
+	if not pureTest(cond) then
+		table.insert(out, { t = "if", cond = cond, thenB = {}, pc = pc, s = pc, m = target, hoist = {} })
+	end
+end
+
 function Structurer:conditionalBody(out, b, e, ctx)
 	local p = self.p
 	local ch = self:chain(b, e)
@@ -11882,8 +11900,7 @@ function Structurer:conditionalBody(out, b, e, ctx)
 				end
 			end
 			if safe then
-				table.insert(out, { t = "if", cond = self:chainCond(ch, target), thenB = {}, pc = b.term.pc,
-					s = b.term.pc, m = target, hoist = {} })
+				self:emitTest(out, ch, target, b.term.pc)
 				return target
 			end
 		end
@@ -11949,8 +11966,7 @@ function Structurer:conditionalBody(out, b, e, ctx)
 		end
 	end
 	if other == ft or other == nil then
-		-- both outcomes continue at the same place: keep the condition for its side effects
-		table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = {}, pc = s, s = s, m = ft, hoist = {} })
+		self:emitTest(out, ch, ft, s)
 		return ft
 	end
 	local obseq = self:breakSeq(other, ctx)

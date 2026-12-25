@@ -10792,18 +10792,6 @@ local sq = memoize(function(n)
 end)
 print(sq(3), sq(3), sq(4))
 
---== RD_survey_SV10_empty_if_from_folded_and_or
--- survey EMPTY_if_pure: Luau O1 folds `picked and false or true` to a test of `picked` with both outcomes true;
--- k23 prints `if picked then end` (O0 prints `not picked or true`)
---@ configs: O1g2 O2g2
---@ absent: if picked then
-local function g(x)
-	local picked = x > 1
-	local choice = picked and false or true
-	return choice, picked
-end
-print(g(2), g(0))
-
 --== RD_survey_SV11_compound_assignment_rhs_not_parenthesized
 -- survey PAREN_compound: k23 prints `value += (step or 1)`, `total += (a + (b or 0))`
 --@ present: value += step or 1

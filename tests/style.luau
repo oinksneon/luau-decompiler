@@ -2146,6 +2146,18 @@ local v = vector.create(1, 2, 3)
 local w = vector.create(4, 5, 6)
 print(7 + (v * n).X, 3 * (v + w).Y, 5 + (n * w).Z, 11 + (w / n).X, 13 * (-v).Y)
 
+--== RD_survey_SV10_empty_if_from_folded_and_or
+-- survey EMPTY_if_pure: Luau O1 folds `picked and false or true` to a test of `picked` with both outcomes true;
+-- k23 prints `if picked then end` (O0 prints `not picked or true`)
+--@ configs: O1g2 O2g2
+--@ absent: if picked then
+local function g(x)
+	local picked = x > 1
+	local choice = picked and false or true
+	return choice, picked
+end
+print(g(2), g(0))
+
 --== S021_SB02_vector_string_arithmetic_is_guarded
 -- BX: a printed string operand (O2 inlined the call) -> the site keeps its order through a cast
 --@ configs: O2g0 O2g1 O2g2

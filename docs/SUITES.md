@@ -42,6 +42,7 @@ CZ04 and CZ05 also pass behavior checks but remain in the ledger because
 [both still use the state machine](https://github.com/oinkskibidi/luau-decompiler/actions/runs/50685992865) in all nine configurations.
 The DA comparison-chain reproducer for #28 moved to `style.luau` to gate its no-state-machine directive.
 DF_RDCF2 moved to `style.luau` because it checks the absence of `if if`, not just behavior.
+SV10 moved to `style.luau` to check that a folded choice leaves no empty local test (#229).
 Three parameter-limit cases moved after [AO triage](https://github.com/oinkskibidi/luau-decompiler/actions/runs/50653106723).
 Three DH and two DL cases moved after k71–75 triage (pre-migration run 50690880991).
 One CR case moved with the #152 fix, alongside a new regression case.
