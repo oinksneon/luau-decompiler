@@ -7069,6 +7069,139 @@ local function writeRange(i)
 	return nil
 end
 
+-- v17 DD1: cold matchInlined tails live outside the hot per-instruction loop.
+local function diOwnTemplateOf(P, PC)
+	if P.diOwnTemplate == nil then
+		for pc, i in PC do
+			if i.op ~= OP.GETUPVAL and i.op ~= OP.SETUPVAL and i.op ~= OP.RETURN then
+				local line = P.lines[pc]
+				if not line or line <= 0 or not DI_CHUNK.inlineOwnLine(P, line) then
+					P.diOwnTemplate = false
+					return false
+				end
+			end
+		end
+		P.diOwnTemplate = true
+	end
+	return P.diOwnTemplate
+end
+
+local function diFinishMatch(P, PC, caps, q, qs, E, T, consumed, lineProven, lineSame, lineChecked, literalProtos,
+	jumpChecks, endJumps, pcMap, captureWrites, storePcs, args, written, creationPc)
+	if not E or E <= qs or consumed < 2 then
+		return nil
+	end
+	if not lineProven or lineSame * 10 < lineChecked * 6 then
+		return nil
+	end
+	-- v16k deinline2 DH: nested bodies can be supplied by separate calls, even with exact source lines.
+	if literalProtos or P.diOwnTemplate == false then
+		return nil
+	end
+	-- v16k deinline2 DH: inspect only viable matches; original template provenance is immutable within this chunk.
+	if P.diOwnTemplate == nil and not diOwnTemplateOf(P, PC) then
+		return nil
+	end
+	-- without line info: a region that is the caller's whole body is a copy of the function, not a call site
+	if not q.lines then
+		local first = 0
+		while q.code[first] and (q.code[first].op == OP.PREPVARARGS or q.code[first].dead) do
+			first += q.code[first].size
+		end
+		local ei = q.code[E]
+		if qs <= first and (E >= q.sizecode or (ei and ei.op == OP.RETURN and E + ei.size >= q.sizecode)) then
+			return nil
+		end
+	end
+	for _, jc in jumpChecks do
+		if pcMap[jc[1]] ~= jc[2] then
+			return nil
+		end
+	end
+	for _, t in endJumps do
+		if t ~= E then
+			return nil
+		end
+	end
+	-- v16k deinline2: no other write may change a captured cell while the restored call is running.
+	if captureWrites then
+		local capRegs = {}
+		for _, c in caps do
+			if c.kind == "reg" then
+				capRegs[c.r] = true
+			end
+		end
+		local pc = qs
+		while pc < E do
+			local i = q.code[pc]
+			local _, writes = rawRW(i)
+			for _, r in writes do
+				if capRegs[r] and not (storePcs[pc] and storePcs[pc][r]) then
+					return nil
+				end
+			end
+			pc += i.size
+		end
+	end
+	-- v16k deinline2 CD/R20: prove bindings after matching, so failed candidate sites stay cheap.
+	if creationPc and not DI_CHUNK.inlineBindingSafe(q, P, creationPc, caps, qs) then
+		return nil
+	end
+	return { E = E, T = T or nil, args = args, written = written, captureWrites = captureWrites,
+		literalProtos = literalProtos } -- v16k deinline2 BQ: printer refusal follows an accepted literal match.
+end
+
+-- the callee calls one of its parameters that the caller bound to a function literal: Luau inlined
+-- that literal's body too. P: MOVE A, param; MOVE A+k, y_k ...; CALL A (n+1) C
+-- returns the next callee pc, the next caller pc and the literal's proto id when a literal body matched
+local function diMatchLiteralCall(matchFn, PC, q, qp, pp, pi, qs0lits, map, owner, args, written, pcMap, rd, wr)
+	local A = pi.a
+	local q2 = pp + pi.size
+	local ys = {}
+	while PC[q2] and PC[q2].op == OP.MOVE and PC[q2].a == A + #ys + 1 do
+		table.insert(ys, PC[q2].b)
+		q2 += PC[q2].size
+	end
+	local ci = PC[q2]
+	if ci and ci.op == OP.CALL and ci.a == A and ci.b == #ys + 1 and (ci.c == 1 or ci.c == 2) then
+		for _, lit in qs0lits do
+			if args[pi.b] == nil and owner[lit.r] == nil then
+				local inner = matchFn(lit.P, lit.P.origCode, lit.caps, q, qp, nil, nil, lit.pc)
+				-- v16k deinline2: nested literal matches do not yet propagate captured-register stores.
+				if inner and not inner.captureWrites and (ci.c == 1) == (inner.T == nil) then
+					local ok = true
+					for j, r in inner.args do
+						if not ys[j + 1] or not rd(ys[j + 1], r) then
+							ok = false
+						end
+					end
+					if ok then
+						map[pi.b], owner[lit.r], args[pi.b] = lit.r, pi.b, lit.r
+						for y in inner.written do
+							local o = owner[y]
+							if o ~= nil then
+								map[o] = nil
+								owner[y] = nil
+							end
+							written[y] = true
+						end
+						if ci.c == 2 then
+							wr(A, inner.T)
+						end
+						local x = pp
+						while x <= q2 do
+							pcMap[x] = qp
+							x += PC[x].size
+						end
+						return q2 + ci.size, inner.E, lit.P.id
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
 -- try to match callee P (original code PC, captures caps) inlined in q starting at qs
 local function matchInlined(P, PC, caps, q, qs, feedsCall, qs0lits, creationPc)
 	-- v16k deinline2 BQ/R13: without source lines a hand-written duplicate is indistinguishable from inlining.
@@ -7255,60 +7388,17 @@ local function matchInlined(P, PC, caps, q, qs, feedsCall, qs0lits, creationPc)
 			pp += pi.size
 			continue
 		end
-		-- the callee calls one of its parameters that the caller bound to a function literal: Luau inlined
-		-- that literal's body too. P: MOVE A, param; MOVE A+k, y_k ...; CALL A (n+1) C
+		-- the callee calls one of its parameters that the caller bound to a function literal (diMatchLiteralCall)
 		if op == OP.MOVE and pi.b < np and map[pi.b] == nil and qs0lits then
-			local A = pi.a
-			local q2 = pp + pi.size
-			local ys = {}
-			while PC[q2] and PC[q2].op == OP.MOVE and PC[q2].a == A + #ys + 1 do
-				table.insert(ys, PC[q2].b)
-				q2 += PC[q2].size
-			end
-			local ci = PC[q2]
-			if ci and ci.op == OP.CALL and ci.a == A and ci.b == #ys + 1 and (ci.c == 1 or ci.c == 2) then
-				for _, lit in qs0lits do
-					if args[pi.b] == nil and owner[lit.r] == nil then
-						local inner = matchInlined(lit.P, lit.P.origCode, lit.caps, q, qp, nil, nil, lit.pc)
-						-- v16k deinline2: nested literal matches do not yet propagate captured-register stores.
-						if inner and not inner.captureWrites and (ci.c == 1) == (inner.T == nil) then
-							local ok = true
-							for j, r in inner.args do
-								if not ys[j + 1] or not rd(ys[j + 1], r) then
-									ok = false
-								end
-							end
-							if ok then
-								literalProtos = literalProtos or {}
-								literalProtos[lit.P.id] = true
-								map[pi.b], owner[lit.r], args[pi.b] = lit.r, pi.b, lit.r
-								for y in inner.written do
-									local o = owner[y]
-									if o ~= nil then
-										map[o] = nil
-										owner[y] = nil
-									end
-									written[y] = true
-								end
-								if ci.c == 2 then
-									wr(A, inner.T)
-								end
-								local x = pp
-								while x <= q2 do
-									pcMap[x] = qp
-									x += PC[x].size
-								end
-								pp = q2 + ci.size
-								qp = inner.E
-								consumed += 2
-								break
-							end
-						end
-					end
-				end
-				if pcMap[q2] then
-					continue
-				end
+			local newPp, newQp, litId = diMatchLiteralCall(matchInlined, PC, q, qp, pp, pi, qs0lits, map, owner, args,
+				written, pcMap, rd, wr)
+			if newPp then
+				literalProtos = literalProtos or {}
+				literalProtos[litId] = true
+				pp = newPp
+				qp = newQp
+				consumed += 2
+				continue
 			end
 		end
 		if not qi or qi.dead or qi.pseudo or not DI_ALLOWED[op] or qi.op ~= op then
@@ -7380,76 +7470,8 @@ local function matchInlined(P, PC, caps, q, qs, feedsCall, qs0lits, creationPc)
 		qp += qi.size
 		consumed += 1
 	end
-	if not E or E <= qs or consumed < 2 then
-		return nil
-	end
-	if not lineProven or lineSame * 10 < lineChecked * 6 then
-		return nil
-	end
-	-- v16k deinline2 DH: nested bodies can be supplied by separate calls, even with exact source lines.
-	if literalProtos or P.diOwnTemplate == false then
-		return nil
-	end
-	-- v16k deinline2 DH: inspect only viable matches; original template provenance is immutable within this chunk.
-	if P.diOwnTemplate == nil then
-		for pc, i in PC do
-			if i.op ~= OP.GETUPVAL and i.op ~= OP.SETUPVAL and i.op ~= OP.RETURN then
-				local line = P.lines[pc]
-				if not line or line <= 0 or not DI_CHUNK.inlineOwnLine(P, line) then
-					P.diOwnTemplate = false
-					return nil
-				end
-			end
-		end
-		P.diOwnTemplate = true
-	end
-	-- without line info: a region that is the caller's whole body is a copy of the function, not a call site
-	if not q.lines then
-		local first = 0
-		while q.code[first] and (q.code[first].op == OP.PREPVARARGS or q.code[first].dead) do
-			first += q.code[first].size
-		end
-		local ei = q.code[E]
-		if qs <= first and (E >= q.sizecode or (ei and ei.op == OP.RETURN and E + ei.size >= q.sizecode)) then
-			return nil
-		end
-	end
-	for _, jc in jumpChecks do
-		if pcMap[jc[1]] ~= jc[2] then
-			return nil
-		end
-	end
-	for _, t in endJumps do
-		if t ~= E then
-			return nil
-		end
-	end
-	-- v16k deinline2: no other write may change a captured cell while the restored call is running.
-	if captureWrites then
-		local capRegs = {}
-		for _, c in caps do
-			if c.kind == "reg" then
-				capRegs[c.r] = true
-			end
-		end
-		local pc = qs
-		while pc < E do
-			local i = q.code[pc]
-			local _, writes = rawRW(i)
-			for _, r in writes do
-				if capRegs[r] and not (storePcs[pc] and storePcs[pc][r]) then
-					return nil
-				end
-			end
-			pc += i.size
-		end
-	end
-	-- v16k deinline2 CD/R20: prove bindings after matching, so failed candidate sites stay cheap.
-	if creationPc and not DI_CHUNK.inlineBindingSafe(q, P, creationPc, caps, qs) then
-		return nil
-	end
-	return { E = E, T = T or nil, args = args, written = written, captureWrites = captureWrites,
-		literalProtos = literalProtos } -- v16k deinline2 BQ: printer refusal follows an accepted literal match.
+	return diFinishMatch(P, PC, caps, q, qs, E, T, consumed, lineProven, lineSame, lineChecked, literalProtos,
+		jumpChecks, endJumps, pcMap, captureWrites, storePcs, args, written, creationPc)
 end
 
 -- register r keeps the value written at pc for the rest of the function: no later write, and pc is not inside a
