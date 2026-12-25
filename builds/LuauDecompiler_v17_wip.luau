@@ -12238,6 +12238,160 @@ function Structurer:tryDuplicateElse(out, ft, other, e, ctx, cond, lastBlock, la
 	return nil
 end
 
+function Structurer:tryEnclosingElse(out, b, ch, ft, other, e, ctx, guards, depth1, s)
+	local p = self.p
+	if other == ctx.elseStart and other >= e then
+		local size = 0
+		for q = ctx.elseStart, ctx.elseEnd - 1 do
+			if p.code[q] and not p.code[q].dead then
+				size += 1
+			end
+		end
+		if size <= 40 and self.dupBudget >= size then
+			self.dupBudget -= size
+			local copyCtx = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, guards = guards, depth = ctx.depth }
+			-- v16k fix_gij: the fall-through may lead past the region (resolved through a jump-only block, e.g. the
+			-- `do break end` of a one-shot repeat jumping to the loop's exit): range(ft, e) is then empty and that path
+			-- fell to the merge; print the jump itself (break / continue / a copy of a small return block, or reported)
+			-- (R4A_NEW21 = bug CU, hunt_r4a's rung)
+			local thenB
+			if ft > e then
+				thenB = {}
+				self:jumpTo(thenB, ft, e, e, self:branchContext(ctx, guards, depth1))
+			else
+				thenB = self:range(ft, e, self:branchContext(ctx, guards, depth1))
+			end
+			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
+			table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
+				hoist = self:hoistInfo(s, e) })
+			return e
+		end
+		if size > 40 and #ch.nodes == 1 and p.blockAt[b.start] == b and jumpTarget(b.term) == other then
+			self.sharedElseWanted = self.sharedElseWanted or {}
+			self.sharedElseWanted[other] = b
+		end
+	end
+	-- v16k fix_gij: the same for the fall-through: resolved through jump-only blocks (the folded `or false` block of
+	-- `if A and B or false then`, B carrying statements) it enters the enclosing else-branch while the taken edge stays in
+	-- this region: `if <reach other> then <other..e> else <copy of the else part> end` (R4A_NEW9 = bug BA; the edge was
+	-- dropped and the A-true/B-false path skipped the else-branch)
+	-- (only in analyzeProto's final attempt, elseCopyRecovery: where an earlier attempt structures the function -- e.g.
+	-- loopExitRecovery keeping a `continue` inside the then-region -- that structure is kept and nothing is copied;
+	-- elseCopyWanted tells analyzeProto that the final attempt can differ from the previous one)
+	local elseCopy = ft == ctx.elseStart and ft >= e and other > s and other < e
+		and self:onlyJumpsTo(ch.ft, other, ft)
+	if elseCopy and not self.elseCopyRecovery then
+		self.elseCopyWanted = true
+	elseif elseCopy then
+		local size = 0
+		for q = ctx.elseStart, ctx.elseEnd - 1 do
+			if p.code[q] and not p.code[q].dead then
+				size += 1
+			end
+		end
+		if size <= 40 and self.dupBudget >= size then
+			self.dupBudget -= size
+			local copyCtx = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, guards = guards, depth = ctx.depth }
+			local thenB = self:range(other, e, self:branchContext(ctx, guards, depth1))
+			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
+			table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
+				hoist = self:hoistInfo(s, e) })
+			return e
+		end
+		if size > 40 and #ch.nodes == 1 and p.blockAt[b.start] == b and jumpTarget(b.term) == other then
+			self.sharedElseWanted = self.sharedElseWanted or {}
+			self.sharedElseWanted[ft] = b
+		end
+	end
+	return nil
+end
+
+function Structurer:finishConditional(out, ch, ftBlock, ft, other, e, ctx, guards, depth1, asGuard, s)
+	local p = self.p
+	if ctx.follows and ctx.follows[other] and other > e then
+		-- early exit to where the enclosing construct continues: guard the rest of this region
+		local rest
+		if ft >= e then
+			-- v11: the fall-through was resolved past this region (e.g. to the loop exit); range(ft, e) would be
+			-- empty and silently drop a break/continue (regress R011)
+			if self:breakSeq(ft, ctx) then
+				rest = self:breakSeq(ft, ctx)
+			elseif ft == ctx.cont or (ctx.cont2 and ft == ctx.cont2) then
+				rest = { { t = "continue" } }
+			elseif ft == e then
+				rest = {}
+			else
+				self:unstructured(out, "conditional fall-through past region to " .. ft, s)
+				return e
+			end
+		else
+			rest = self:range(ft, e, self:branchContext(ctx, guards, depth1))
+		end
+		local st = { t = "if", cond = self:chainCond(ch, ft), thenB = rest, pc = s, s = s, m = e,
+			hoist = self:hoistInfo(s, e) }
+		if asGuard and not st.elseB then self:markTailGuard(st, ch, other, ft) end
+		table.insert(out, st)
+		return e
+	end
+	local exitStmts = self:exitBlockStmts(other)
+	if exitStmts then
+		table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = table.clone(exitStmts), pc = s, s = s, m = ft, hoist = {} })
+		self:copied(other, ch.nodes) -- v16k fix_gij: the chain's edges into `other` are printed (R4A_NEW6 = bug AJ)
+		return ft
+	end
+	-- v14: the fall-through is only a bare jump to ft and the other exit lies between it and ft:
+	--   [conds] -> ft0: JUMP ft ; other: <code> ; ft
+	-- (e.g. nested ifs whose innermost then-branch is empty). This is `if <reach other> then <other..ft> end`.
+	-- v15: ft may also lie past the region when the region's end leads there (the if is the last statement of an
+	-- enclosing branch whose end jumps on to ft): then the if ends at e (regress R036)
+	local fend = ft
+	-- v16k fix_gij: only when the block at e is reachable: a DEAD block at e (the outer then-arm's dead end jump) leads
+	-- nowhere, so a jump to ft is not "falling to the region end" (R4A_NEW15 = bug BW: the inner `break` was lost)
+	if ft > e and ((ctx.follows and ctx.follows[ft]) or (p.blockAt[e] and self.reachable[p.blockAt[e]]
+		and self:resolveTrivial(e, nil, true) == ft)) then
+		fend = e
+	end
+	if ch.ft and ch.ft ~= ft and other > ch.ft and other < fend and fend <= e then
+		local ok = true
+		for _, bb in p.blocks do
+			if bb.start >= ch.ft and bb.start < other and self.reachable[bb]
+				and not (isJumpOnly(bb) and self:resolveTrivial(bb.start, nil, true) == ft) then
+				ok = false
+			end
+		end
+		if ok then
+			local follows = { [ft] = true, [fend] = true }
+			local sub = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, follows = follows, followsFor = fend,
+				guards = guards, depth = depth1 }
+			table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = self:range(other, fend, sub), pc = s, s = s,
+				m = fend, hoist = self:hoistInfo(s, fend) })
+			return fend
+		end
+	end
+	-- A folded one-shot continue can jump past a live merge to a terminal
+	-- block. Copy that return only on the fall-through edge; the taken edge
+	-- still enters the merge (or the rest of this arm) normally. The bare
+	-- jump writes no registers. Calls and CLOSEUPVALS in the copy run only
+	-- on the original exit path, which immediately returns from the function.
+	if self.tailExitRecovery and not ctx.brk and not ctx.cont and ft > e and other <= e and isJumpOnly(ftBlock)
+		and ftBlock.endPc == other and jumpTarget(ftBlock.term) == ft then
+		local terminal = self:exitBlockStmts(ft)
+		if terminal and #p.blockAt[ft].insns <= self.dupBudget then
+			self.dupBudget -= #p.blockAt[ft].insns
+			table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = table.clone(terminal),
+				pc = s, s = s, m = other, hoist = {} })
+			self:copied(ft, { ftBlock })
+			return other
+		end
+	end
+	if ft == e and other > e then
+		self.failedBoundaries = self.failedBoundaries or {}
+		self.failedBoundaries[e] = s
+	end
+	self:unstructured(out, "conditional jump to " .. other, s)
+	return ft
+end
+
 function Structurer:conditionalBody(out, b, e, ctx)
 	local p = self.p
 	local ch = self:chain(b, e)
@@ -12387,151 +12541,11 @@ function Structurer:conditionalBody(out, b, e, ctx)
 		table.insert(out, st)
 		return merge
 	end
-	if ctx.elseStart and other == ctx.elseStart and other >= e and ctx.elseFor == e then
-		local size = 0
-		for q = ctx.elseStart, ctx.elseEnd - 1 do
-			if p.code[q] and not p.code[q].dead then
-				size += 1
-			end
-		end
-		if size <= 40 and self.dupBudget >= size then
-			self.dupBudget -= size
-			local copyCtx = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, guards = guards, depth = ctx.depth }
-			-- v16k fix_gij: the fall-through may lead past the region (resolved through a jump-only block, e.g. the
-			-- `do break end` of a one-shot repeat jumping to the loop's exit): range(ft, e) is then empty and that path
-			-- fell to the merge; print the jump itself (break / continue / a copy of a small return block, or reported)
-			-- (R4A_NEW21 = bug CU, hunt_r4a's rung)
-			local thenB
-			if ft > e then
-				thenB = {}
-				self:jumpTo(thenB, ft, e, e, self:branchContext(ctx, guards, depth1))
-			else
-				thenB = self:range(ft, e, self:branchContext(ctx, guards, depth1))
-			end
-			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
-			table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
-				hoist = self:hoistInfo(s, e) })
-			return e
-		end
-		if size > 40 and #ch.nodes == 1 and p.blockAt[b.start] == b and jumpTarget(b.term) == other then
-			self.sharedElseWanted = self.sharedElseWanted or {}
-			self.sharedElseWanted[other] = b
-		end
+	if ctx.elseStart and ctx.elseFor == e and (other == ctx.elseStart or ft == ctx.elseStart) then
+		local res = self:tryEnclosingElse(out, b, ch, ft, other, e, ctx, guards, depth1, s)
+		if res ~= nil then return res end
 	end
-	-- v16k fix_gij: the same for the fall-through: resolved through jump-only blocks (the folded `or false` block of
-	-- `if A and B or false then`, B carrying statements) it enters the enclosing else-branch while the taken edge stays in
-	-- this region: `if <reach other> then <other..e> else <copy of the else part> end` (R4A_NEW9 = bug BA; the edge was
-	-- dropped and the A-true/B-false path skipped the else-branch)
-	-- (only in analyzeProto's final attempt, elseCopyRecovery: where an earlier attempt structures the function -- e.g.
-	-- loopExitRecovery keeping a `continue` inside the then-region -- that structure is kept and nothing is copied;
-	-- elseCopyWanted tells analyzeProto that the final attempt can differ from the previous one)
-	local elseCopy = ctx.elseStart and ft == ctx.elseStart and ft >= e and ctx.elseFor == e and other > s and other < e
-		and self:onlyJumpsTo(ch.ft, other, ft)
-	if elseCopy and not self.elseCopyRecovery then
-		self.elseCopyWanted = true
-	elseif elseCopy then
-		local size = 0
-		for q = ctx.elseStart, ctx.elseEnd - 1 do
-			if p.code[q] and not p.code[q].dead then
-				size += 1
-			end
-		end
-		if size <= 40 and self.dupBudget >= size then
-			self.dupBudget -= size
-			local copyCtx = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, guards = guards, depth = ctx.depth }
-			local thenB = self:range(other, e, self:branchContext(ctx, guards, depth1))
-			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
-			table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
-				hoist = self:hoistInfo(s, e) })
-			return e
-		end
-		if size > 40 and #ch.nodes == 1 and p.blockAt[b.start] == b and jumpTarget(b.term) == other then
-			self.sharedElseWanted = self.sharedElseWanted or {}
-			self.sharedElseWanted[ft] = b
-		end
-	end
-	if ctx.follows and ctx.follows[other] and other > e then
-		-- early exit to where the enclosing construct continues: guard the rest of this region
-		local rest
-		if ft >= e then
-			-- v11: the fall-through was resolved past this region (e.g. to the loop exit); range(ft, e) would be
-			-- empty and silently drop a break/continue (regress R011)
-			if self:breakSeq(ft, ctx) then
-				rest = self:breakSeq(ft, ctx)
-			elseif ft == ctx.cont or (ctx.cont2 and ft == ctx.cont2) then
-				rest = { { t = "continue" } }
-			elseif ft == e then
-				rest = {}
-			else
-				self:unstructured(out, "conditional fall-through past region to " .. ft, s)
-				return e
-			end
-		else
-			rest = self:range(ft, e, self:branchContext(ctx, guards, depth1))
-		end
-		local st = { t = "if", cond = self:chainCond(ch, ft), thenB = rest, pc = s, s = s, m = e,
-			hoist = self:hoistInfo(s, e) }
-		if asGuard and not st.elseB then self:markTailGuard(st, ch, other, ft) end
-		table.insert(out, st)
-		return e
-	end
-	local exitStmts = self:exitBlockStmts(other)
-	if exitStmts then
-		table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = table.clone(exitStmts), pc = s, s = s, m = ft, hoist = {} })
-		self:copied(other, ch.nodes) -- v16k fix_gij: the chain's edges into `other` are printed (R4A_NEW6 = bug AJ)
-		return ft
-	end
-	-- v14: the fall-through is only a bare jump to ft and the other exit lies between it and ft:
-	--   [conds] -> ft0: JUMP ft ; other: <code> ; ft
-	-- (e.g. nested ifs whose innermost then-branch is empty). This is `if <reach other> then <other..ft> end`.
-	-- v15: ft may also lie past the region when the region's end leads there (the if is the last statement of an
-	-- enclosing branch whose end jumps on to ft): then the if ends at e (regress R036)
-	local fend = ft
-	-- v16k fix_gij: only when the block at e is reachable: a DEAD block at e (the outer then-arm's dead end jump) leads
-	-- nowhere, so a jump to ft is not "falling to the region end" (R4A_NEW15 = bug BW: the inner `break` was lost)
-	if ft > e and ((ctx.follows and ctx.follows[ft]) or (p.blockAt[e] and self.reachable[p.blockAt[e]]
-		and self:resolveTrivial(e, nil, true) == ft)) then
-		fend = e
-	end
-	if ch.ft and ch.ft ~= ft and other > ch.ft and other < fend and fend <= e then
-		local ok = true
-		for _, bb in p.blocks do
-			if bb.start >= ch.ft and bb.start < other and self.reachable[bb]
-				and not (isJumpOnly(bb) and self:resolveTrivial(bb.start, nil, true) == ft) then
-				ok = false
-			end
-		end
-		if ok then
-			local follows = { [ft] = true, [fend] = true }
-			local sub = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, follows = follows, followsFor = fend,
-				guards = guards, depth = depth1 }
-			table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = self:range(other, fend, sub), pc = s, s = s,
-				m = fend, hoist = self:hoistInfo(s, fend) })
-			return fend
-		end
-	end
-	-- A folded one-shot continue can jump past a live merge to a terminal
-	-- block. Copy that return only on the fall-through edge; the taken edge
-	-- still enters the merge (or the rest of this arm) normally. The bare
-	-- jump writes no registers. Calls and CLOSEUPVALS in the copy run only
-	-- on the original exit path, which immediately returns from the function.
-	if self.tailExitRecovery and not ctx.brk and not ctx.cont and ft > e and other <= e and isJumpOnly(ftBlock)
-		and ftBlock.endPc == other and jumpTarget(ftBlock.term) == ft then
-		local terminal = self:exitBlockStmts(ft)
-		if terminal and #p.blockAt[ft].insns <= self.dupBudget then
-			self.dupBudget -= #p.blockAt[ft].insns
-			table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = table.clone(terminal),
-				pc = s, s = s, m = other, hoist = {} })
-			self:copied(ft, { ftBlock })
-			return other
-		end
-	end
-	if ft == e and other > e then
-		self.failedBoundaries = self.failedBoundaries or {}
-		self.failedBoundaries[e] = s
-	end
-	self:unstructured(out, "conditional jump to " .. other, s)
-	return ft
+	return self:finishConditional(out, ch, ftBlock, ft, other, e, ctx, guards, depth1, asGuard, s)
 end
 
 -- v14: a repeat body can jump past the presumed start of the until-condition (cs) into the condition itself;
