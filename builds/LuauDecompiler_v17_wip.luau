@@ -20272,7 +20272,27 @@ local function bqCreationPc(p, F)
 	return at[F.id] or false
 end
 
-local bqBoundaryExempt, bqHoldsInline -- mutually recursive: a child's exempt boundary pcs are not inline code
+-- compileExprIndexExpr sets the key's line for GETTABLEKS/N, but not for GETTABLE with local
+-- operands. In `return t[\n k]` the key can therefore lie past every recorded line of F.
+-- There is no closing-line metadata to bound the gap, even with blank lines before k.
+local function bqSplitIndexStart(chunk, sourceEnd)
+	local first = math.huge
+	for id = 0, #chunk.protos do
+		local F = chunk.protos[id]
+		local last = sourceEnd(F)
+		if F ~= chunk.main and not F.isvararg and last and last < first then
+			for pc, i in F.origCode do
+				if i.op == OP.GETTABLE and F.lines[pc] == last then
+					first = last
+					break
+				end
+			end
+		end
+	end
+	return first
+end
+
+local bqBoundaryExempt, bqHoldsInline
 local bqClosureFlow
 
 -- H: instruction i at pc of p cannot be inlined code of owner F when p creates F later (a copy follows its
@@ -20298,7 +20318,9 @@ function bqHoldsInline(chunk, F, sourceEnd)
 			local line = F.lines[pc]
 			if not line or line < F.linedefined or line > last then
 				holds = true
-			elseif i.op ~= OP.NEWCLOSURE and i.op ~= OP.DUPCLOSURE and i.op ~= OP.CAPTURE then
+			else
+				-- A grandchild can be created by an inlined child. Only that child's
+				-- own creation and captures qualify for its closure-flow exemption.
 				for _, id in F.p do
 					local child = chunk.protos[id]
 					local childEnd = child and sourceEnd(child)
@@ -20407,8 +20429,11 @@ local function bqConsumes(F, j, held)
 	elseif j.op == OP.CALL or j.op == OP.SETLIST then
 		local first = if j.op == OP.CALL then j.a + 1 else j.b
 		local count = if j.op == OP.CALL then j.b - 1 else j.c - 1
+		if held[j.a] or count <= 0 or (j.op == OP.CALL and j.c == 0) then
+			return false
+		end
 		for r in held do
-			if r >= first and (count < 0 or r < first + count) and not held[j.a] then
+			if r >= first and r < first + count then
 				return true
 			end
 		end
@@ -20441,11 +20466,16 @@ function bqClosureFlow(p, F)
 		if (i.op == OP.NEWCLOSURE and p.p[i.d] == F.id) or (i.op == OP.DUPCLOSURE and p.k[i.d] and p.k[i.d].proto == F.id) then
 			flow[c] = true
 			local held, q = { [i.a] = true }, c + i.size
+			local captures = F.nups
 			while q < p.sizecode do
 				local j = p.origCode[q]
 				if not j or bqJumpsInto(p, q, c, q) then
 					break
-				elseif j.op == OP.CAPTURE then
+				elseif captures > 0 then
+					if j.op ~= OP.CAPTURE then
+						break
+					end
+					captures -= 1
 					flow[q] = true
 				elseif j.op == OP.MOVE and held[j.b] then
 					flow[q], held[j.a] = true, true
@@ -20617,6 +20647,7 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 			return true
 		end
 		chunk.inlineCoverageComplete = function()
+			local splitIndexStart = nil
 			for id = 0, #chunk.protos do
 				local p = chunk.protos[id]
 				if p.failed or not sourceEnd(p) then
@@ -20654,6 +20685,12 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 					local line = p.lines[pc]
 					if not line or line <= 0 then
 						return false
+					end
+					if i.op == OP.GETTABLEKS or i.op == OP.GETTABLEN then
+						splitIndexStart = splitIndexStart or bqSplitIndexStart(chunk, sourceEnd)
+						if line > splitIndexStart then
+							return false
+						end
 					end
 					for _, owner in ownersOf(line) do
 						-- Creating a closure is not executing its body. Ancestors are not available for inlining.

@@ -618,3 +618,90 @@ local function pick(a, b)
 end
 print(pcall(pick, false, 3), pcall(pick, true, 4), pcall(pick, 1, 3))
 print(table.concat(log, ","))
+
+--== BQ192_NEG_SPLIT_INDEX_HEADER
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 3
+end
+local function keep(v)
+	local w = v * 2
+	return w
+end
+local ID = {}
+local function use(x)
+	local p = keep(x)
+	local q = keep(x)
+	local h = x[1] local function f(t, k) return t[
+k] end
+	ID[f] = "f"
+	f(x, "s")
+	return p, q
+end
+print(use(setmetatable({}, { __index = note, __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_ALIAS_STORE
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x, M)
+	local p = keep(x)
+	local q = keep(x)
+	local function f(t, v) t.k = v end f(M, f)
+	return p, q, M.k == f
+end
+print(use(4, {}))
+return use
+
+--== BQ192_NEG_NESTED_CREATION
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x)
+	local p = keep(x)
+	local q = keep(x)
+	local function outer(v)
+		local function f(t)
+			local function g() return t end
+			return g
+		end
+		return f(v)
+	end
+	local inner = outer(x)
+	return p, q, inner()
+end
+print(use(7))
+return use
+
+--== BQ192_CALL_FRAME
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x, g)
+	local p = keep(x)
+	local q = keep(x)
+	local function f(fn) return g(fn) end
+	return p, q, f(f)
+end
+print(use(5, type))
+return use
+
+--== BQ192_OPEN_ARGUMENTS
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x, g, ...)
+	local p = keep(x)
+	local q = keep(x)
+	local t = { function() return x end, ... }
+	return p, q, t[1](), #t, g(function() return x end, ...)
+end
+print(use(6, function(fn, ...) return fn(), ... end, 8, 9))
+return use
