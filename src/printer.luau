@@ -2932,18 +2932,7 @@ function Printer:planD(node)
 	end
 end
 
--- v16k fix_scopes D1: the exact choice of Printer:wrapScopes (choose(.., exact = true)), where a statement whose group
--- is not closable may still start a wrap by hoisting (hcut): the wrap [n, m] ends where every local declared in n..m
--- is last used by m except those of statements recorded by Printer:noteHoistable that are used later (H: `local GA3 =
--- GA ... local v6 = GA3` + `local tbl4 = {v6, v5[2]}`: the temporaries die at m, tbl4 lives on). H's names are
--- declared right before the wrap's `do` (w.hoist = H's statements, w.recs = their records) and count as active from
--- the wrap's first statement on. Such a wrap holds exactly that group: each `local x` stays next to the statements
--- computing x. Afterwards the hoisting wraps that end no more locals than they hoist (a chain `local v2 = v1 + a`,
--- `local v3 = v2 + b`, ...) are all dropped when the block stays within the limit without them. -> wraps, peak,
--- adjAt (adjAt[m] = how many of this block's locals counted by a block nested in statement m are not active there:
--- ended minus hoisted ahead of their statement), or nil when nothing is hoistable.
-function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls, peakAt, active, best)
-	local N, lineAt = node.N, node.lineAt
+function Printer.hoistRecords(node, sc, list0, stmtOf, decls)
 	-- hrec[d] = the record of statement d's declaration when every local statement d declares belongs to it
 	local hrec, any = {}, false
 	for k = list0 + 1, #sc.list do
@@ -2960,13 +2949,184 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 		end
 	end
 	for d, h in hrec do
-		if h and h.n == decls[d] and d <= N then
+		if h and h.n == decls[d] and d <= node.N then
 			any = true
 		else
 			hrec[d] = false
 		end
 	end
-	if not any then
+	return any and hrec or nil
+end
+
+-- the wrap [n, m] for a group starting at n that is not closable as printed: every local declared in n..m is last
+-- used by m except those of the hoistable statements H (used after m), and some local ends. Preferred: the first
+-- such m where every statement of H lives on after m at least as long as the group is long (`local v6 = v5`,
+-- `local v7 = v5 * 2` read at the end: an O2-inlined call with two results), not a temporary dying soon after m
+-- (hoisted, it would stay active to the end of the block); else the first such m. -> m, number of locals ending,
+-- H (statement numbers, ascending)
+-- v16k fix_scopes D1.1 (review R9): with `best`, when no such m exists, the m that ends the most locals net of
+-- the hoisted ones that die soon (not "good": hoisted, they stay active until the enclosing wrap or block ends,
+-- although a wrap could have ended them right after their last use) instead of the first one
+function Printer.hoistCut(n, hi, best, hoisted, reach, hrec, decls, shadows)
+	local bNH, cnt = n, 0 -- bNH: the furthest reach of the statements that are not in H
+	local H, nH, leave, blocked, first = {}, 0, {}, {}, nil
+	for m = n, hi - 1 do
+		-- members of H last used by m die at m
+		for _, e in leave[m] or EMPTY_LIST do
+			if H[e] then
+				H[e] = nil
+				nH -= 1
+				cnt += decls[e]
+			end
+		end
+		if not hoisted[m] then
+			local r = reach[m] or m
+			if hrec[m] and r > m then
+				H[m] = true
+				nH += 1
+				leave[r] = leave[r] or {}
+				table.insert(leave[r], m)
+			else
+				cnt += decls[m] or 0
+				if r > bNH then
+					bNH = r
+				end
+			end
+		end
+		if bNH >= hi then
+			break
+		end
+		while bNH <= m and nH > 0 and cnt > 0 do
+			local list = {}
+			for e in H do
+				table.insert(list, e)
+			end
+			table.sort(list)
+			local bad = nil
+			for _, e in list do
+				if blocked[e] == nil then
+					blocked[e] = shadows(n, e)
+				end
+				if blocked[e] then
+					bad = e
+					break
+				end
+			end
+			if not bad then
+				local good, waste = true, 0
+				for _, e in list do
+					if reach[e] - m < m - n + 1 then
+						good = false
+						waste += decls[e]
+					end
+				end
+				if good then
+					return m, cnt, list
+				end
+				-- v16k fix_scopes D1.2: policy "min": the fewest hoisted locals, then the most ended, then the earlier
+				-- cut (on chains every longer cut scores higher, and a long cut's inside then hoists short-lived
+				-- temporaries again)
+				local nh = 0
+				for _, e in list do
+					nh += decls[e]
+				end
+				if
+					not first
+					or (best == true and cnt - waste > first[4])
+					or (best == "min" and (nh < first[5] or (nh == first[5] and cnt > first[2])))
+				then
+					first = { m, cnt, list, cnt - waste, nh }
+				end
+				break
+			end
+			-- a statement whose names would capture a use (review R1) is not hoisted from n: its locals stay in
+			-- the group, which then has to reach its last use
+			H[bad] = nil
+			nH -= 1
+			cnt += decls[bad]
+			if reach[bad] > bNH then
+				bNH = reach[bad]
+			end
+		end
+		if bNH >= hi then
+			break
+		end
+	end
+	if first then
+		return first[1], first[2], first[3]
+	end
+	return nil
+end
+
+-- as sweep(wraps), for the hoisting wraps in the list: a hoisted local is active from its wrap's first statement
+-- until the innermost wrap around that wrap ends
+function Printer.sweepHoists(wraps, N, active, decls, peakAt)
+	local hst, cov, endsAt, opensH = {}, {}, {}, {}
+	for _, w in wraps do
+		endsAt[w[2]] = endsAt[w[2]] or {}
+		table.insert(endsAt[w[2]], w)
+		if w.nh then
+			opensH[w[1]] = (opensH[w[1]] or 0) + w.nh
+			for _, e in w.hoist do
+				hst[e] = true
+				for m = w[1], e - 1 do
+					cov[m] = (cov[m] or 0) + decls[e]
+				end
+			end
+		end
+	end
+	local gone, pending, adjAt = {}, {}, {}
+	local peak, cnt, closed = active, active, 0
+	for m = 1, N + 1 do
+		cnt += (opensH[m] or 0) + (if hst[m] then 0 else decls[m] or 0)
+		adjAt[m] = closed - (cov[m] or 0)
+		peak = math.max(peak, cnt, (peakAt[m] or 0) - closed + (cov[m] or 0))
+		local ws = endsAt[m]
+		if ws then
+			table.sort(ws, function(x, y)
+				return x[1] > y[1]
+			end)
+			for _, w in ws do
+				for q = w[1], m do
+					if not gone[q] then
+						gone[q] = true
+						local k = if hst[q] then 0 else decls[q] or 0
+						cnt -= k
+						closed += k
+					end
+				end
+				-- the locals hoisted before wraps inside w end with w
+				for i = #pending, 1, -1 do
+					local pw = pending[i]
+					if pw[1] >= w[1] then
+						cnt -= pw.nh
+						closed += pw.nh
+						table.remove(pending, i)
+					end
+				end
+				if w.nh then
+					table.insert(pending, w)
+				end
+			end
+		end
+	end
+	return peak, adjAt
+end
+
+-- v16k fix_scopes D1: the exact choice of Printer:wrapScopes (choose(.., exact = true)), where a statement whose group
+-- is not closable may still start a wrap by hoisting (hoistCut): the wrap [n, m] ends where every local declared in n..m
+-- is last used by m except those of statements recorded by Printer:noteHoistable that are used later (H: `local GA3 =
+-- GA ... local v6 = GA3` + `local tbl4 = {v6, v5[2]}`: the temporaries die at m, tbl4 lives on). H's names are
+-- declared right before the wrap's `do` (w.hoist = H's statements, w.recs = their records) and count as active from
+-- the wrap's first statement on. Such a wrap holds exactly that group: each `local x` stays next to the statements
+-- computing x. Afterwards the hoisting wraps that end no more locals than they hoist (a chain `local v2 = v1 + a`,
+-- `local v3 = v2 + b`, ...) are all dropped when the block stays within the limit without them. -> wraps, peak,
+-- adjAt (adjAt[m] = how many of this block's locals counted by a block nested in statement m are not active there:
+-- ended minus hoisted ahead of their statement), or nil when nothing is hoistable.
+function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls, peakAt, active, best)
+	local N, lineAt = node.N, node.lineAt
+	local hrec = Printer.hoistRecords(node, sc, list0, stmtOf, decls)
+	if not hrec then
 		return nil
 	end
 	-- hoisted[d]: statement d's locals are declared before a wrap (they declare nothing at d); cover[m] = hoisted
@@ -3029,105 +3189,6 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 		end
 		return false
 	end
-	-- the wrap [n, m] for a group starting at n that is not closable as printed: every local declared in n..m is last
-	-- used by m except those of the hoistable statements H (used after m), and some local ends. Preferred: the first
-	-- such m where every statement of H lives on after m at least as long as the group is long (`local v6 = v5`,
-	-- `local v7 = v5 * 2` read at the end: an O2-inlined call with two results), not a temporary dying soon after m
-	-- (hoisted, it would stay active to the end of the block); else the first such m. -> m, number of locals ending,
-	-- H (statement numbers, ascending)
-	-- v16k fix_scopes D1.1 (review R9): with `best`, when no such m exists, the m that ends the most locals net of
-	-- the hoisted ones that die soon (not "good": hoisted, they stay active until the enclosing wrap or block ends,
-	-- although a wrap could have ended them right after their last use) instead of the first one
-	local function hcut(n, hi, best)
-		local bNH, cnt = n, 0 -- bNH: the furthest reach of the statements that are not in H
-		local H, nH, leave, blocked, first = {}, 0, {}, {}, nil
-		for m = n, hi - 1 do
-			-- members of H last used by m die at m
-			for _, e in leave[m] or EMPTY_LIST do
-				if H[e] then
-					H[e] = nil
-					nH -= 1
-					cnt += decls[e]
-				end
-			end
-			if not hoisted[m] then
-				local r = reach[m] or m
-				if hrec[m] and r > m then
-					H[m] = true
-					nH += 1
-					leave[r] = leave[r] or {}
-					table.insert(leave[r], m)
-				else
-					cnt += decls[m] or 0
-					if r > bNH then
-						bNH = r
-					end
-				end
-			end
-			if bNH >= hi then
-				break
-			end
-			while bNH <= m and nH > 0 and cnt > 0 do
-				local list = {}
-				for e in H do
-					table.insert(list, e)
-				end
-				table.sort(list)
-				local bad = nil
-				for _, e in list do
-					if blocked[e] == nil then
-						blocked[e] = shadows(n, e)
-					end
-					if blocked[e] then
-						bad = e
-						break
-					end
-				end
-				if not bad then
-					local good, waste = true, 0
-					for _, e in list do
-						if reach[e] - m < m - n + 1 then
-							good = false
-							waste += decls[e]
-						end
-					end
-					if good then
-						return m, cnt, list
-					end
-					-- v16k fix_scopes D1.2: policy "min": the fewest hoisted locals, then the most ended, then the earlier
-					-- cut (on chains every longer cut scores higher, and a long cut's inside then hoists short-lived
-					-- temporaries again)
-					local nh = 0
-					for _, e in list do
-						nh += decls[e]
-					end
-					if
-						not first
-						or (best == true and cnt - waste > first[4])
-						or (best == "min" and (nh < first[5] or (nh == first[5] and cnt > first[2])))
-					then
-						first = { m, cnt, list, cnt - waste, nh }
-					end
-					break
-				end
-				-- a statement whose names would capture a use (review R1) is not hoisted from n: its locals stay in
-				-- the group, which then has to reach its last use
-				H[bad] = nil
-				nH -= 1
-				cnt += decls[bad]
-				if reach[bad] > bNH then
-					bNH = reach[bad]
-				end
-			end
-			if bNH >= hi then
-				break
-			end
-		end
-		if first then
-			return first[1], first[2], first[3]
-		end
-		return nil
-	end
 	local function hpeakIn(a, b, base, closed)
 		local p, cnt = 0, base
 		for m = a, b do
@@ -3137,7 +3198,7 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 		return p
 	end
 	-- as choose(lo, hi, base, closed, true, wraps)
-	local bestCut = false -- v16k fix_scopes D1.1: hcut's policy for this planning pass (see the end)
+	local bestCut = false -- v16k fix_scopes D1.1: hoistCut's policy for this planning pass (see the end)
 	local function chooseH(lo, hi, base, closed, wraps)
 		local open, ended = 0, 0
 		local ca, cb, cc = nil, nil, 0
@@ -3170,7 +3231,7 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 				n = b + 1
 			else
 				flush()
-				local e, cnt2, list = hcut(n, hi, bestCut)
+				local e, cnt2, list = Printer.hoistCut(n, hi, bestCut, hoisted, reach, hrec, decls, shadows)
 				-- a group whose first statement would be hoisted starts after it instead (its locals stay active
 				-- from there on either way, and it keeps its `local x = ...`)
 				if e and list[1] ~= n then
@@ -3200,67 +3261,13 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 		end
 		flush()
 	end
-	-- as sweep(wraps), for the hoisting wraps in the list: a hoisted local is active from its wrap's first statement
-	-- until the innermost wrap around that wrap ends
-	local function sweepH(wraps)
-		local hst, cov, endsAt, opensH = {}, {}, {}, {}
-		for _, w in wraps do
-			endsAt[w[2]] = endsAt[w[2]] or {}
-			table.insert(endsAt[w[2]], w)
-			if w.nh then
-				opensH[w[1]] = (opensH[w[1]] or 0) + w.nh
-				for _, e in w.hoist do
-					hst[e] = true
-					for m = w[1], e - 1 do
-						cov[m] = (cov[m] or 0) + decls[e]
-					end
-				end
-			end
-		end
-		local gone, pending, adjAt = {}, {}, {}
-		local peak, cnt, closed = active, active, 0
-		for m = 1, N + 1 do
-			cnt += (opensH[m] or 0) + (if hst[m] then 0 else decls[m] or 0)
-			adjAt[m] = closed - (cov[m] or 0)
-			peak = math.max(peak, cnt, (peakAt[m] or 0) - closed + (cov[m] or 0))
-			local ws = endsAt[m]
-			if ws then
-				table.sort(ws, function(x, y)
-					return x[1] > y[1]
-				end)
-				for _, w in ws do
-					for q = w[1], m do
-						if not gone[q] then
-							gone[q] = true
-							local k = if hst[q] then 0 else decls[q] or 0
-							cnt -= k
-							closed += k
-						end
-					end
-					-- the locals hoisted before wraps inside w end with w
-					for i = #pending, 1, -1 do
-						local pw = pending[i]
-						if pw[1] >= w[1] then
-							cnt -= pw.nh
-							closed += pw.nh
-							table.remove(pending, i)
-						end
-					end
-					if w.nh then
-						table.insert(pending, w)
-					end
-				end
-			end
-		end
-		return peak, adjAt
-	end
 	local function plan(best)
 		table.clear(hoisted)
 		table.clear(cover)
 		bestCut = best
 		local wraps = {}
 		chooseH(1, N, active, 0, wraps)
-		local p, adjAt = sweepH(wraps)
+		local p, adjAt = Printer.sweepHoists(wraps, N, active, decls, peakAt)
 		-- the weak hoisting wraps (no wraps inside) go together when not needed
 		local strong, weak = {}, false
 		for _, w in wraps do
@@ -3271,7 +3278,7 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 			end
 		end
 		if weak then
-			local p2, adj2 = sweepH(strong)
+			local p2, adj2 = Printer.sweepHoists(strong, N, active, decls, peakAt)
 			if p2 <= math.max(p, LOCAL_LIMIT) then
 				wraps, p, adjAt = strong, p2, adj2
 			end
@@ -3296,7 +3303,7 @@ function Printer:hoistChoice(node, fctx, sc, list0, seqAt, stmtOf, reach, decls,
 					table.insert(rest, x)
 				end
 			end
-			local p2, adj2 = sweepH(rest)
+			local p2, adj2 = Printer.sweepHoists(rest, N, active, decls, peakAt)
 			if p2 <= math.max(p, LOCAL_LIMIT) then
 				wraps, p, adjAt = rest, p2, adj2
 			end
