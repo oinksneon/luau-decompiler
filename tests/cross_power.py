@@ -8,6 +8,7 @@ from harness_r3 import CONFIGS, Decompiler, code_offsets, load_cases, roblox_enc
 
 # #192: restored calls a false BQ4.1 gap used to discard (case -> (call text, count at O2g1/g2, normal and roblox)).
 BQ192_CALLS = {
+    "BQ192_SPLIT_INDEX_DISJOINT": ("mirror(", 2),
     "BQ192_ISSUE_MIRROR_METHOD": ("mirror(", 2), "BQ192_ISSUE_MIRROR_LOCAL": ("mirror(", 2),
     "BQ192_ISSUE_PREDICATE": ("mirror(", 1), "BQ192_ASSIGNED_FIELD_FUNCTION": ("scale(", 2),
     "BQ192_TABLE_OF_CLOSURES": ("triple(", 2), "BQ192_IIFE": ("bump(", 2),

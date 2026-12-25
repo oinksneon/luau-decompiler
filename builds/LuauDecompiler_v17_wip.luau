@@ -20264,32 +20264,55 @@ local function bqCreationPc(p, F)
 		for pc, i in p.origCode do
 			local pid = i.op == OP.NEWCLOSURE and p.p[i.d] or (i.op == OP.DUPCLOSURE and p.k[i.d] and p.k[i.d].proto)
 			if pid then
-				at[pid] = math.min(at[pid] or pc, pc)
+				local sites = at[pid]
+				if not sites then
+					sites = { first = pc }
+					at[pid] = sites
+				end
+				sites.first = math.min(sites.first, pc)
+				table.insert(sites, pc)
 			end
 		end
 		p.bqCreated = at
 	end
-	return at[F.id] or false
+	local sites = at[F.id]
+	return sites and sites.first or false, sites
+end
+
+-- Bucket a line by the last function header strictly before it. A new header
+-- cannot intervene between F's recorded end and its key: a nested function
+-- would already contribute to sourceEnd(F). The key can share the next header.
+local function bqHeaderBefore(list, line)
+	local lo, hi = 1, #list + 1
+	while lo < hi do
+		local mid = (lo + hi) // 2
+		if list[mid].s < line then
+			lo = mid + 1
+		else
+			hi = mid
+		end
+	end
+	return lo - 1
 end
 
 -- compileExprIndexExpr sets the key's line for GETTABLEKS/N, but not for GETTABLE with local
 -- operands. In `return t[\n k]` the key can therefore lie past every recorded line of F.
 -- There is no closing-line metadata to bound the gap, even with blank lines before k.
-local function bqSplitIndexStart(chunk, sourceEnd)
-	local first = math.huge
-	for id = 0, #chunk.protos do
-		local F = chunk.protos[id]
-		local last = sourceEnd(F)
-		if F ~= chunk.main and not F.isvararg and last and last < first then
+local function bqSplitIndexStart(list)
+	local starts = {}
+	for _, iv in list do
+		local F, last = iv.owner, iv.e
+		if not F.isvararg then
 			for pc, i in F.origCode do
 				if i.op == OP.GETTABLE and F.lines[pc] == last then
-					first = last
+					local bucket = bqHeaderBefore(list, last + 1)
+					starts[bucket] = math.min(starts[bucket] or last, last)
 					break
 				end
 			end
 		end
 	end
-	return first
+	return starts
 end
 
 local bqBoundaryExempt, bqHoldsInline
@@ -20462,8 +20485,10 @@ function bqClosureFlow(p, F)
 		return flow
 	end
 	flow = {}
-	for c, i in p.origCode do
-		if (i.op == OP.NEWCLOSURE and p.p[i.d] == F.id) or (i.op == OP.DUPCLOSURE and p.k[i.d] and p.k[i.d].proto == F.id) then
+	local _, sites = bqCreationPc(p, F)
+	if sites then
+		for _, c in sites do
+			local i = p.origCode[c]
 			flow[c] = true
 			local held, q = { [i.a] = true }, c + i.size
 			local captures = F.nups
@@ -20686,13 +20711,15 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 					if not line or line <= 0 then
 						return false
 					end
+					local owners = ownersOf(line)
 					if i.op == OP.GETTABLEKS or i.op == OP.GETTABLEN then
-						splitIndexStart = splitIndexStart or bqSplitIndexStart(chunk, sourceEnd)
-						if line > splitIndexStart then
+						splitIndexStart = splitIndexStart or bqSplitIndexStart(ownerIndex)
+						local start = next(splitIndexStart) and splitIndexStart[bqHeaderBefore(ownerIndex, line)]
+						if start and line > start then
 							return false
 						end
 					end
-					for _, owner in ownersOf(line) do
+					for _, owner in owners do
 						-- Creating a closure is not executing its body. Ancestors are not available for inlining.
 						if not owner.isvararg and not ancestors[owner] and owner ~= created and tails[pc] ~= owner
 							and not bqBoundaryExempt(chunk, p, pc, i, line, owner, sourceEnd) then
