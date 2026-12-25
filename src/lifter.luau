@@ -1695,6 +1695,143 @@ function Lifter.cqExpand(e)
 	return copy(e)
 end
 
+-- Record incoming source extrema by target, including conditional jumps to fallthrough.
+function Lifter.setlistEdges(p)
+	local low, high = {}, {}
+	-- buildBlocks ends a block at every jumpTarget, even when its target isn't a live instruction.
+	for _, block in p.blocks do
+		local j = block.term
+		if j then
+			local s1, s2 = succOf(p, j)
+			local target = s2 or (s1 ~= j.pc + j.size and s1)
+			if target then
+				low[target] = math.min(low[target] or j.pc, j.pc)
+				high[target] = math.max(high[target] or j.pc, j.pc)
+			end
+		end
+	end
+	return next(low) and low, high
+end
+
+-- Only count distinct keys once the number of stores no longer proves they fit. Replay the
+-- already validated prefix once, then maintain the exact count for the rest of this table.
+function Lifter.setlistKeysFit(p, state, pc, key)
+	if not state.keys then
+		state.keys = {}
+		local q = state.nt.pc + state.nt.size
+		while q < pc do
+			local j = p.code[q]
+			if j and not j.dead and j.op == OP.SETTABLEKS and j.b == state.nt.a then
+				local k = p.k[j.aux].value
+				if not state.keys[k] then
+					state.keys[k] = true
+					state.nkeys += 1
+				end
+			end
+			q += j and j.size or 1
+		end
+	end
+	if not state.keys[key] then
+		state.keys[key] = true
+		state.nkeys += 1
+	end
+	return state.nkeys <= state.cap
+end
+
+-- BT r5 (#8): a split SETLIST resizes the array part to `last` when last > sizearray (luaH_resizearray, which also
+-- pulls following integer keys out of the hash); a plain `t[i] = v` or table.move replay does not. The plain replay is
+-- kept only when the table provably still has the NEWTABLE's array size: its only definition is that NEWTABLE, no
+-- path enters between them, every store has a constant string key (an integer key makes the printed prefix drop its
+-- padding, R016, and can rehash the array) and their number fits the hash part (no rehash), earlier SETLISTs and this
+-- one stay within aux, and nothing else can reach the table. Otherwise the faithful replay (setlistgrow) is needed.
+function Lifter.setlistPrefixSafe(p, i, state, low, high)
+	local nt, A = state.nt, i.a
+	-- Targets in (nt, i] include AUX words and collapsed ranges. A later SETLIST can enclose a formerly
+	-- external back edge, so retain its source, not the result of comparing it to the previous endpoint.
+	if low then
+		for target = state.pc + 1, i.pc do
+			if low[target] then
+				if low[target] < nt.pc then
+					return false
+				end
+				state.maxFrom = math.max(state.maxFrom, high[target])
+			end
+		end
+	end
+	local pc = math.max(state.pc, nt.pc + nt.size)
+	while pc < i.pc do
+		local j = p.code[pc]
+		if j and not j.dead then
+			local op = j.op
+			if (op == OP.SETTABLEKS or op == OP.SETTABLEN or op == OP.SETTABLE) and j.b == A then
+				-- an integer key makes the printed prefix drop its array padding (R016) and can rehash the array, so
+				-- the printed table need not have aux slots here even when the input's table does (131026)
+				local kc = op == OP.SETTABLEKS and p.k[j.aux]
+				local key = kc and type(kc.value) == "string" and kc.value
+				if j.a == A or not key then
+					return false
+				end
+				state.stores += 1
+				if state.stores > state.cap and not Lifter.setlistKeysFit(p, state, pc, key) then
+					return false
+				end
+			elseif op == OP.SETLIST and j.a == A then
+				if j.c == 0 or j.aux + j.c - 2 > nt.aux then
+					return false
+				end
+			elseif (op == OP.GETTABLE or op == OP.GETTABLEKS or op == OP.GETTABLEN or op == OP.LENGTH) and j.b == A then
+				-- reads leave the layout alone
+			elseif table.find(j.reads or NO_REGS, A) then
+				return false
+			end
+		end
+		pc += j and j.size or 1
+	end
+	state.pc = i.pc
+	return true
+end
+
+-- Sweep in pc order regardless of block order or retries. Between successive writes of a register its
+-- prefix advances only once over each word; Luau has a bounded register file. Keep only the answers.
+function Lifter.computeSetlistLimits(p)
+	local low, high = Lifter.setlistEdges(p)
+	-- computeDefUse rebuilds this live-only list after de-inlining and value-region collapse.
+	local active, limits = {}, { insns = p.insns }
+	for _, j in p.insns do
+		if j.op == OP.SETLIST and j.c ~= 0 then
+			local state = active[j.a]
+			if state then
+				if not Lifter.setlistPrefixSafe(p, j, state, low, high) then
+					active[j.a] = nil
+				elseif state.maxFrom < j.pc then
+					limits[j.pc] = state.nt.aux
+				end
+			end
+		end
+		for _, r in j.writes do
+			active[r] = nil
+		end
+		if j.op == OP.NEWTABLE then
+			active[j.a] = { nt = j, pc = j.pc, maxFrom = -1, stores = 0, nkeys = 0,
+				cap = j.b == 0 and 0 or 2 ^ (j.b - 1) }
+		end
+	end
+	return limits
+end
+
+function Lifter:setlistMayResize(i, last)
+	-- Value regions run before def-use and reject any statement replay in emit.
+	if self.mode == "region" then
+		return true
+	end
+	local p = self.p
+	if not p.setlistLimits or p.setlistLimits.insns ~= p.insns then
+		p.setlistLimits = Lifter.computeSetlistLimits(p)
+	end
+	local limit = p.setlistLimits[i.pc]
+	return not limit or last > limit
+end
+
 local function recordClosure(p, pc, proto, home)
 	p.closureSites = p.closureSites or {}
 	table.insert(p.closureSites, { pc = pc, proto = proto, home = home })
@@ -2243,6 +2380,7 @@ function Lifter:lift1(i)
 			pend.depth = math.max(pend.depth or 1, (self.consumedDepth or 0) + 1)
 		else
 			local tbl = self:get(A)
+			local grow = C ~= 0 and self:setlistMayResize(i, i.aux + #vals - 1) -- BT r5 (#8)
 			if C == 0 then
 				-- v16k fix-r4a: `__rt.setlist(t, index, ...)` (a function of the chunk's runtime table: table.move and
 				-- select captured when the chunk starts) instead of an inline function that read the globals table and
@@ -2256,9 +2394,9 @@ function Lifter:lift1(i)
 				local call = { t = "call", fn = { t = "helper", name = "setlist" }, args = args,
 					setlistMulti = { index = i.aux, vals = vals, multret = true } }
 				self:emit({ t = "callstmt", call = call, pc = i.pc })
-			elseif #vals == 1 then
+			elseif #vals == 1 and not grow then
 				self:emit({ t = "assign", targets = { Index(tbl, K(i.aux, "number")) }, values = vals, pc = i.pc, setlist = true })
-			elseif (function()
+			elseif not grow and (function()
 				-- v11: side-effect-free values that do not read the table can be stored one by one (same result),
 				-- which lets the rejoin pass restore the original constructor shape (regress R010)
 				-- only constants and plain (non-ref-captured) registers: no metamethods, no memory reads
@@ -2282,7 +2420,7 @@ function Lifter:lift1(i)
 				end
 				-- v16k fix-r4a: `__rt.move` = table.move (see materialize; regress R4A_E1)
 				self.p.rtHelpers = true
-				local call = { t = "call", fn = { t = "helper", name = "move" },
+				local call = { t = "call", fn = { t = "helper", name = grow and "setlistgrow" or "move" },
 					args = { { t = "table", items = items }, K(1, "number"), K(#vals, "number"), K(i.aux, "number"), tbl },
 					setlistMulti = { index = i.aux, vals = vals, target = tbl } }
 				self:emit({ t = "callstmt", call = call, pc = i.pc })

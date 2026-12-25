@@ -25,7 +25,11 @@ All 13 `fuzz_r5` table reductions had same-level mismatches in the R5 ledger
 triage (pre-migration run 50701835922). On `6955605` (run 51576997104), eight
 passed and five still failed. Seed 181039 became the ninth gated case after
 sorting its printed entries to exclude unstable `pairs` order (runs 51676232146
-and 51676262517). The `s<seed>.luau` provenance entries hash the
+and 51676262517). Seeds 1660, 2389 and 126436 became gated with the split
+SETLIST growth and leading array padding fixes for #8; seed 131026 remains open.
+The same fixes gate the fresh-seed forced-mode reductions 2102841 and 2103121 (#254), and
+2101161 guards the split prefix's array padding they rely on.
+The `s<seed>.luau` provenance entries hash the
 raw reductions before restoring the guarded `show` function where noted.
 
 ## Ledger history

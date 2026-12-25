@@ -541,6 +541,9 @@ one closure per local, up to 192 to stay within the compiler's local limit.
 `deinline_methods` grows the number of module methods around two inlined
 `mirror` calls to expose whole-chunk retries (#192). It uses O2g1 and O2g2
 because O2 inlines the calls and de-inlining requires line information.
+At O1g1 and O2g1, `split_setlist` grows the number of separate split constructors
+in one function and `split_setlist_tail` grows the positional tail of one split
+constructor. These isolate repeated whole-function and prefix scans respectively.
 Each runner uses a separate VM
 in one process, warming each build once per size, then alternating builds
 for three rounds. At the last size (including screen caps and adaptive

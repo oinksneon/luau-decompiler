@@ -140,6 +140,16 @@ def table(n, kind):
     return "local x = ...\nreturn {" + ",".join(items) + "}"
 
 
+def split_setlist(n):
+    # Four hash slots guarantee only three fields. The fourth store from a lower
+    # register cuts markConstructors before SETLIST. Keep each rejoin list short.
+    return "local x, sink, c = ...\n" + "if c then sink({a=x, b=x, c=x, d=x, 1, 2, 3}) end\n" * n
+
+
+def split_setlist_tail(n):
+    return "return {if flag then 1 else {id = 1}," + ",".join(map(str, range(2, n + 1))) + "}"
+
+
 def upvalues(n):
     names = [f"x{i}" for i in range(n)]
     return ("local " + ", ".join(names) + " = ...\nreturn function()\nreturn "
@@ -207,6 +217,8 @@ FAMILIES = {
     "nested_captures": Family(nested_captures, 64, 1024),
     "many_captured": Family(many_captured, 12, 192),
     "deinline_methods": Family(deinline_methods, 32, 512, 192, configs=((2, 1), (2, 2))),
+    "split_setlist": Family(split_setlist, 250, 1000, configs=((1, 1), (2, 1))),
+    "split_setlist_tail": Family(split_setlist_tail, 5000, 20000, configs=((1, 1), (2, 1))),
 }
 SCREEN = {"cb": 1000, "db": 1000, "de": 500, "du": 8192, "dn": 16, "dv": 128, "straight": 1024}
 LIMIT = {"linear": 1.3}
