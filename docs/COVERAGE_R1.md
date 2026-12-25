@@ -116,6 +116,16 @@ Reaching them likely needs a closer reading of the preconditions before more gen
   value region;
 - gap 9: a value region whose tree holds a copied by-reference register as a method receiver or constructor key.
 
+## Retry stages (`fuzz_r8b`)
+
+On `a6dccd2`, coverage run `51721119802` compared the initial families with
+the suites and earlier generators. A follow-up on just the revised families
+(`51723755601`, seeds 0–299) reached copied and shared `else` arms, inlined
+early exits, sibling and one-shot tails, forward staging and test unthreading.
+Ordered reads reached the batch lift, not the final `strictOrder` fallback.
+The one-shot cases reached both tail layouts but not the `relocatedJoin`
+check's unexpected-exit branch.
+
 ## Judged unreachable from Luau source with this compiler
 
 Later coverage work can skip these counters. Each needs bytecode that the Luau compiler used here (pluau 0.1.2)

@@ -9,7 +9,7 @@ import re
 from failure_keys import differential_key, read_known
 
 
-GENERATORS = ("fuzz_r1", "fuzz_r2", "fuzz_r3b", "fuzz_r3a2", "fuzz_r4", "fuzz_r5", "fuzz_r6", "fuzz_r7", "fuzz_r8")
+GENERATORS = ("fuzz_r1", "fuzz_r2", "fuzz_r3b", "fuzz_r3a2", "fuzz_r4", "fuzz_r5", "fuzz_r6", "fuzz_r7", "fuzz_r8", "fuzz_r8b")
 CROSS_CONFIGS = {f"O{o}g{g}->O{target}g{g}": (o, g, target)
                  for o, target in ((1, 2), (2, 1), (0, 1), (0, 2))
                  for g in ((2,) if o == 0 else (0, 1, 2))}

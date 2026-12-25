@@ -18,6 +18,7 @@ import fuzz_r5
 import fuzz_r6
 import fuzz_r7
 import fuzz_r8
+import fuzz_r8b
 import harness_r3 as H
 import hunt_r1
 import scale_r3
@@ -276,10 +277,16 @@ class WorkflowTools(unittest.TestCase):
                     self.assertIn("\n=> RET ", trace)
 
     def test_r8_reference(self):
-        seeds = range(6 * len(fuzz_r8.FAMILIES))
+        self.check_reference(fuzz_r8)
+
+    def test_r8b_reference(self):
+        self.check_reference(fuzz_r8b)
+
+    def check_reference(self, generator):
+        seeds = range(6 * len(generator.FAMILIES))
         for seed in seeds:
-            src = source_for("", "", "fuzz_r8", seed)
-            self.assertEqual(src, fuzz_r8.gen(seed))
+            src = source_for("", "", generator.__name__, seed)
+            self.assertEqual(src, generator.gen(seed))
             for o, g in H.CONFIGS:
                 with self.subTest(seed=seed, O=o, g=g):
                     ok, trace, _ = H.run_program(src, o, g)
@@ -287,7 +294,7 @@ class WorkflowTools(unittest.TestCase):
                     self.assertIn("\n=> RET ", trace)
                     self.assertFalse(trace.startswith("\n=>"), trace)
                     self.assertNotRegex(trace, r"(?:table|function|thread): 0x[0-9a-fA-F]+")
-        print(f"fuzz_r8 reference: {len(seeds)} seeds x {len(H.CONFIGS)} configs", flush=True)
+        print(f"{generator.__name__} reference: {len(seeds)} seeds x {len(H.CONFIGS)} configs", flush=True)
 
     def test_r4_detects_wrong_addition(self):
         build = Path("builds/LuauDecompiler_v17_wip.luau")
