@@ -2097,6 +2097,133 @@ local function liftSetList(self, i, A, B, C)
 	end
 end
 
+local function liftCtorField(self, i, A, op, p, pend)
+	local key = stmtKey(p, op, i, self)
+	local child = self.pending[A]
+	local v = self:get(A)
+	if v.t == "closure" and #pend.e.items == 0 and pend.e.ntB and self.mode == "main" then
+		-- The printer may need this store kept separate to preserve NEWTABLE allocation.
+		v.ctorStore = i.pc
+	end
+	if pend.ctorBuf then
+		local first = pend.ctorBuf[1]
+		if first.ctorRead then
+			-- Evaluate the import once in the original frame, then take
+			-- the item value regardless of the lookup's truthiness.
+			v = Bin("or", Bin("and", first.values[1], K(false)), v)
+		else
+			-- TableShape sees stores in this generated closure, but the
+			-- printer's statement scan and the original CAPTUREs do not.
+			for _, st in pend.ctorBuf do
+				for _, target in st.targets or {} do
+					if target.t == "index" and target.obj.r ~= nil then
+						p.bufferedStores = p.bufferedStores or {}
+						p.bufferedStores[target.obj.r] = true
+					end
+				end
+			end
+			v = { t = "iife", stmts = pend.ctorBuf, value = v }
+		end
+		pend.ctorBuf = nil
+	end
+	-- v16k read2 BT: retain store syntax evidence for same-config constructor prediction (R22).
+	-- Keyed items never change the positional count cached by SETLIST.
+	table.insert(pend.e.items, { k = key, v = v, storeOp = op, storePc = i.pc })
+	pend.depth = math.max(pend.depth or 1, (self.consumedDepth or 0) + 1)
+	summarize(key, pend.sum, self.known)
+	summarize(v, pend.sum, self.known)
+	-- A completed single string field with an unsequenced leaf has an exact
+	-- summary and nothing for markOuter to tag, including through nested records.
+	if i.pc == pend.ctorEnd and #pend.e.items == 1 and self.mode == "main" and op == OP.SETTABLEKS
+		and pend.e.templateKeys and #pend.e.templateKeys == 1 and pend.e.templateKeys[1].kind == "string"
+		and not v.seq and not v.cqConst
+		and (v.t == "reg" or v.t == "vararg" or (child and child.plainRecord and child.e == v)) then
+		pend.plainRecord, pend.exact = true, true
+	end
+	-- v16k fix_62127 (AR): inserting a key that may be nil / NaN raises right here: an observable effect, so later
+	-- effects must not move before the constructor
+	if key.t ~= "k" or not (key.kind == "string" or key.kind == "boolean" or (key.kind == "number" and key.v == key.v)) then
+		pend.sum.side = true
+	end
+end
+
+local function liftPower(self, i, A, B, C)
+	local crExp = false -- v16k fix_k (CR v7): a fast exponent that is a constant of the source (O0)
+	-- v16k fix_k (CR): a POW at O1/O2 had no constant exponent (else POWK): keep it a run-time value (printed
+	-- as a constant it would become POWK with its fast paths); at O0 every literal exponent is a POW operand.
+	-- A value region is lifted before def-use analysis: a constant exponent computed inside it refuses the
+	-- region, one read at the region's start is bound by liftPseudo
+	local o1Pow = self:o1Evidence()
+	local cqCe = nil
+	-- O0: a reassigned/captured constant base must stay non-constant before get(B) consumes pending[B],
+	-- or recompiling O0 output at O1/O2 folds it with pow() while runtime bases use POWK.
+	if not o1Pow and not self.chunk.csDispatchAll and self.mode ~= "region" then
+		local kv = self:constValue(i, C)
+		if (kv == 2 or kv == 0.5 or kv == 3) and self:constReg(i, B) and not self:crSourceConst(i, B, nil) then
+			self:bindNonConst(i, B)
+		end
+	end
+	local l = self:get(B)
+	if o1Pow and self.mode ~= "region" then
+		local isConst, kv = self:constReg(i, C)
+		if isConst and (kv == nil or kv == 2 or kv == 0.5 or kv == 3) then
+			self:bindNonConst(i, C)
+		end
+	elseif self.mode ~= "region" then
+		-- v16k fix_k (CR v5 / v6 -> CR v7): O0 -- an exponent with a fast value (through copies and arithmetic too)
+		-- that is no compile-time constant of the source (a local the program reassigns) is bound: run-time at every
+		-- level, as in the original at every level; a constant of the source (a literal, a never-reassigned local)
+		-- prints as a constant like the source (rev_fix_k R16: binding it next to an equivalent literal mixed the
+		-- endpoints; R15: values through MOVE / arithmetic). Base and exponent both constant: folded with pow()
+		-- Forced dispatch printing (every function a state machine, chunk.csDispatchAll): every fast exponent is
+		-- bound -- O2 does not inline a state machine, so an exponent printed as a constant would run POWK where
+		-- the original, inlined and folded with pow() at O2, does not; POW everywhere is the source endpoint at
+		-- every level -- unless the base prints as a constant (a constant tree, or a register whose constant
+		-- expression CQ prints below): folded with pow() at every level, the value POW computes
+		local kv = self:constValue(i, C)
+		if kv == 2 or kv == 0.5 or kv == 3 then
+			if l.t == "reg" then
+				cqCe = self:constExprOf(i, B)
+			end
+			if self.chunk.csDispatchAll then
+				if not (Lifter.constTree(l) or cqCe) then
+					self:bindNonConst(i, C)
+				end
+			elseif not (self:constReg(i, B) and self:crSourceConst(i, B, 1)) then
+				if self:crSourceConst(i, C, 1) then
+					crExp = true
+				else
+					self:bindNonConst(i, C)
+				end
+			end
+		end
+	end
+	local r = self:get(C, false)
+	-- v16k fix_k (CR v7): a constant-of-the-source exponent read from a variable: a dispatch function prints that
+	-- variable as a predeclared register (no compile-time constant), so the node carries its constant expression
+	-- (Printer:expr), as the source's constant (rev_fix_k R16 forced mode)
+	if crExp and r.t == "reg" then
+		r.cqConst = self:constExprOf(i, C)
+	end
+	-- v16k fix_k (CQ v3): only when the exponent prints as a constant (one printed as a dispatch variable is no
+	-- compile-time constant: POW = pow() at every level, whatever the base)
+	if cqCe and (Lifter.constTree(r) or r.cqConst) then
+		l.cqConst = cqCe
+	end
+	if o1Pow and self.mode == "region" and Lifter.constTree(r) and not Lifter.constTree(l) then
+		self:fail("pow constant exponent")
+	end
+	-- v16k fix_k (CR v7): O0, forced dispatch printing binds every fast exponent (Lifter:lift1): a fast constant
+	-- exponent computed inside a value region refuses the region (lifted as statements, it is bound)
+	if not o1Pow and self.mode == "region" and self.chunk.csDispatchAll and Lifter.constTree(r) then
+		local v = Lifter.constNumber(r)
+		if v == 2 or v == 0.5 or v == 3 then
+			self:fail("pow constant exponent")
+		end
+	end
+	self:set(i, A, Bin(ARITH[OP.POW], l, r))
+end
+
 function Lifter:lift1(i)
 	local op, p = i.op, self.p
 	local A, B, C = i.a, i.b, i.c
@@ -2170,53 +2297,7 @@ function Lifter:lift1(i)
 			end
 		end
 		if pend and pend.e.t == "table" then
-			local key = stmtKey(p, op, i, self)
-			local child = self.pending[A]
-			local v = self:get(A)
-			if v.t == "closure" and #pend.e.items == 0 and pend.e.ntB and self.mode == "main" then
-				-- The printer may need this store kept separate to preserve NEWTABLE allocation.
-				v.ctorStore = i.pc
-			end
-			if pend.ctorBuf then
-				local first = pend.ctorBuf[1]
-				if first.ctorRead then
-					-- Evaluate the import once in the original frame, then take
-					-- the item value regardless of the lookup's truthiness.
-					v = Bin("or", Bin("and", first.values[1], K(false)), v)
-				else
-					-- TableShape sees stores in this generated closure, but the
-					-- printer's statement scan and the original CAPTUREs do not.
-					for _, st in pend.ctorBuf do
-						for _, target in st.targets or {} do
-							if target.t == "index" and target.obj.r ~= nil then
-								p.bufferedStores = p.bufferedStores or {}
-								p.bufferedStores[target.obj.r] = true
-							end
-						end
-					end
-					v = { t = "iife", stmts = pend.ctorBuf, value = v }
-				end
-				pend.ctorBuf = nil
-			end
-			-- v16k read2 BT: retain store syntax evidence for same-config constructor prediction (R22).
-			-- Keyed items never change the positional count cached by SETLIST.
-			table.insert(pend.e.items, { k = key, v = v, storeOp = op, storePc = i.pc })
-			pend.depth = math.max(pend.depth or 1, (self.consumedDepth or 0) + 1)
-			summarize(key, pend.sum, self.known)
-			summarize(v, pend.sum, self.known)
-			-- A completed single string field with an unsequenced leaf has an exact
-			-- summary and nothing for markOuter to tag, including through nested records.
-			if i.pc == pend.ctorEnd and #pend.e.items == 1 and self.mode == "main" and op == OP.SETTABLEKS
-				and pend.e.templateKeys and #pend.e.templateKeys == 1 and pend.e.templateKeys[1].kind == "string"
-				and not v.seq and not v.cqConst
-				and (v.t == "reg" or v.t == "vararg" or (child and child.plainRecord and child.e == v)) then
-				pend.plainRecord, pend.exact = true, true
-			end
-			-- v16k fix_62127 (AR): inserting a key that may be nil / NaN raises right here: an observable effect, so later
-			-- effects must not move before the constructor
-			if key.t ~= "k" or not (key.kind == "string" or key.kind == "boolean" or (key.kind == "number" and key.v == key.v)) then
-				pend.sum.side = true
-			end
+			liftCtorField(self, i, A, op, p, pend)
 		else
 			local pb = self.pending[B]
 			if pb and not pb.group then
@@ -2298,80 +2379,13 @@ function Lifter:lift1(i)
 		end
 		self:emit({ t = "return", values = values, pc = i.pc })
 	elseif ARITH[op] then
-		local crExp = false -- v16k fix_k (CR v7): a fast exponent that is a constant of the source (O0)
-		-- v16k fix_k (CR): a POW at O1/O2 had no constant exponent (else POWK): keep it a run-time value (printed
-		-- as a constant it would become POWK with its fast paths); at O0 every literal exponent is a POW operand.
-		-- A value region is lifted before def-use analysis: a constant exponent computed inside it refuses the
-		-- region, one read at the region's start is bound by liftPseudo
-		local o1Pow = op == OP.POW and self:o1Evidence()
-		local cqCe = nil
-		-- O0: a reassigned/captured constant base must stay non-constant before get(B) consumes pending[B],
-		-- or recompiling O0 output at O1/O2 folds it with pow() while runtime bases use POWK.
-		if op == OP.POW and not o1Pow and not self.chunk.csDispatchAll and self.mode ~= "region" then
-			local kv = self:constValue(i, C)
-			if (kv == 2 or kv == 0.5 or kv == 3) and self:constReg(i, B) and not self:crSourceConst(i, B, nil) then
-				self:bindNonConst(i, B)
-			end
+		if op == OP.POW then
+			liftPower(self, i, A, B, C)
+		else
+			local l = self:get(B)
+			local r = self:get(C, op == OP.AND or op == OP.OR)
+			self:set(i, A, Bin(ARITH[op], l, r))
 		end
-		local l = self:get(B)
-		if o1Pow and self.mode ~= "region" then
-			local isConst, kv = self:constReg(i, C)
-			if isConst and (kv == nil or kv == 2 or kv == 0.5 or kv == 3) then
-				self:bindNonConst(i, C)
-			end
-		elseif op == OP.POW and self.mode ~= "region" then
-			-- v16k fix_k (CR v5 / v6 -> CR v7): O0 -- an exponent with a fast value (through copies and arithmetic too)
-			-- that is no compile-time constant of the source (a local the program reassigns) is bound: run-time at every
-			-- level, as in the original at every level; a constant of the source (a literal, a never-reassigned local)
-			-- prints as a constant like the source (rev_fix_k R16: binding it next to an equivalent literal mixed the
-			-- endpoints; R15: values through MOVE / arithmetic). Base and exponent both constant: folded with pow()
-			-- Forced dispatch printing (every function a state machine, chunk.csDispatchAll): every fast exponent is
-			-- bound -- O2 does not inline a state machine, so an exponent printed as a constant would run POWK where
-			-- the original, inlined and folded with pow() at O2, does not; POW everywhere is the source endpoint at
-			-- every level -- unless the base prints as a constant (a constant tree, or a register whose constant
-			-- expression CQ prints below): folded with pow() at every level, the value POW computes
-			local kv = self:constValue(i, C)
-			if kv == 2 or kv == 0.5 or kv == 3 then
-				if l.t == "reg" then
-					cqCe = self:constExprOf(i, B)
-				end
-				if self.chunk.csDispatchAll then
-					if not (Lifter.constTree(l) or cqCe) then
-						self:bindNonConst(i, C)
-					end
-				elseif not (self:constReg(i, B) and self:crSourceConst(i, B, 1)) then
-					if self:crSourceConst(i, C, 1) then
-						crExp = true
-					else
-						self:bindNonConst(i, C)
-					end
-				end
-			end
-		end
-		local r = self:get(C, op == OP.AND or op == OP.OR)
-		-- v16k fix_k (CR v7): a constant-of-the-source exponent read from a variable: a dispatch function prints that
-		-- variable as a predeclared register (no compile-time constant), so the node carries its constant expression
-		-- (Printer:expr), as the source's constant (rev_fix_k R16 forced mode)
-		if crExp and r.t == "reg" then
-			r.cqConst = self:constExprOf(i, C)
-		end
-		-- v16k fix_k (CQ v3): only when the exponent prints as a constant (one printed as a dispatch variable is no
-		-- compile-time constant: POW = pow() at every level, whatever the base)
-		if cqCe and (Lifter.constTree(r) or r.cqConst) then
-			l.cqConst = cqCe
-		end
-		if o1Pow and self.mode == "region" and Lifter.constTree(r) and not Lifter.constTree(l) then
-			self:fail("pow constant exponent")
-		end
-		-- v16k fix_k (CR v7): O0, forced dispatch printing binds every fast exponent (Lifter:lift1): a fast constant
-		-- exponent computed inside a value region refuses the region (lifted as statements, it is bound)
-		if op == OP.POW and not o1Pow and self.mode == "region" and self.chunk.csDispatchAll and Lifter.constTree(r) then
-			local v = Lifter.constNumber(r)
-			if v == 2 or v == 0.5 or v == 3 then
-				self:fail("pow constant exponent")
-			end
-		end
-		self:set(i, A, Bin(ARITH[op], l, r))
 	elseif ARITHK[op] then
 		-- v16k fix_k (CR): a POWK base was no constant (else the power would have been folded with pow()): with a
 		-- fast-path exponent keep it a run-time value (in a value region: a constant base computed inside refuses
