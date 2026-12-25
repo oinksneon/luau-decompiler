@@ -1482,6 +1482,7 @@ local runsCodeShared function Printer:dispatchBody(p, fctx) -- v16k modsplit: ca
 					local t2 = table.clone(ctor)
 					t2.predHash, t2.predArr = hn, an -- the stores re-create the size: no padding
 					t2.predLocalHash, t2.predShapeArr, t2.predUnmodeled = hn, an, false -- #272: exactEmptyPrediction
+					t2.localDecl = true -- #254: printed as the single-name `local tbl = ...` of the cglocal block
 					local init = st.values[1]
 					if init.t == "call" then
 						init = table.clone(init)

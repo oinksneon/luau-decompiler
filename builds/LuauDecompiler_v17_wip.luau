@@ -13946,6 +13946,73 @@ function Printer:splitArrayPad(e, items, predArr, hpad, fctx, eligible)
 	return aux - np, last
 end
 
+-- #254 (2109105): a split prefix with an integer key outside 1..np before a positional item gets neither trailing nor
+-- split nils (either could overwrite it), so its array part stayed np and an [np + 1] store hit Luau's boundary rehash
+-- inside the constructor, shrinking the input's hash part. Nothing can observe a positional value before the literal
+-- completes, and Luau flushes it before the next keyed item, so `[i] = v` at its own position writes the same slots in
+-- the same order. The literal is then key-only and leadingArrayPad reserves aux before any item. That is exact only if
+-- no earlier keyed item can rehash the reserved table: each is an integer key in 1..aux (an array slot) or one of at
+-- most 2^(B-1) distinct non-numeric constant keys. Returns the items and the hash padding recomputed for them.
+function Printer:keyedPositionals(e, items, predArr, predHash, hpad, fctx)
+	local aux = e.ntAux or 0
+	local np, last = 0, nil
+	for n, it in items do
+		if it.positional then
+			if it.v.multret then
+				return nil
+			end
+			np += 1
+			last = n
+		end
+	end
+	if not last or np + predArr >= aux or not e.ntB or e.ntB == 0 then
+		return nil
+	end
+	local cap = 2 ^ (e.ntB - 1)
+	local keys, nkeys, blocked = {}, 0, false
+	for n = 1, last - 1 do
+		local k = not items[n].positional and items[n].k
+		if not k then
+			continue
+		elseif k.t ~= "k" or k.kind == "nil" then
+			return nil
+		elseif k.kind == "number" then
+			if not (k.v >= 1 and k.v <= aux and k.v == math.floor(k.v)) then
+				return nil
+			end
+			blocked = blocked or k.v > np
+		elseif not keys[k.v] then
+			keys[k.v] = true
+			nkeys += 1
+			if nkeys > cap then
+				return nil
+			end
+		end
+	end
+	if not blocked then
+		return nil
+	end
+	local out, i = table.create(#items), 0
+	for n, it in items do
+		if it.positional then
+			i += 1
+			out[n] = { k = K(i, "number"), v = it.v }
+		else
+			out[n] = it
+		end
+	end
+	if hpad > 0 then
+		hpad = 0
+		if encodedHashSize(#out + predHash) < e.ntB then
+			hpad = math.max(0, (e.ntB == 1 and 1 or (2 ^ (e.ntB - 2) + 1)) - #out)
+		end
+	end
+	if self:leadingArrayPad(e, out, hpad, fctx, true) == 0 then
+		return nil
+	end
+	return out, hpad
+end
+
 function Printer.appendNils(out, count)
 	for _ = 1, count do
 		table.insert(out, "nil")
@@ -14001,12 +14068,31 @@ end
 -- after reassignment of the same local).
 -- Luau counts only identifier fields (predLocalHash, not `t["!"]`) and numeric keys in
 -- visit order, including a short `for i = 1, K` loop index (predShapeArr).
+-- #254: TableShape predicts only a single-name `local x = {}` / `local x = setmetatable({}, mt)` (Printer:declTable);
+-- a reassignment `x = {}`, a multiple local or a nested literal gets no prediction. Only an array credit requires the
+-- declaration: a hash-only reassignment keeps its legacy unpadded form, since `_ = nil` fields would take hash nodes.
 function Printer.exactEmptyPrediction(e)
 	local predHash, predArr = e.predLocalHash or 0, e.predShapeArr or 0
-	if not e.predUnmodeled and predArr == (e.ntAux or 0) and encodedHashSize(predHash) == (e.ntB or 0) then
+	if (e.localDecl or (e.ntAux or 0) == 0) and not e.predUnmodeled and predArr == (e.ntAux or 0) and encodedHashSize(predHash) == (e.ntB or 0) then
 		return predHash, predArr
 	end
 	return 0, 0
+end
+
+-- #254: mark a copy of the table a single-name local declaration initializes (`v` or setmetatable's first argument)
+-- for exactEmptyPrediction; the shared lifted node stays unmarked.
+function Printer.declTable(v)
+	if v.t == "table" and #v.items == 0 then
+		v = table.clone(v)
+		v.localDecl = true
+	elseif v.t == "call" and v.fn and v.fn.t == "global" and v.fn.name == "setmetatable" and #v.args == 2
+		and v.args[1].t == "table" and #v.args[1].items == 0 then
+		v = table.clone(v)
+		v.args = table.clone(v.args)
+		v.args[1] = table.clone(v.args[1])
+		v.args[1].localDecl = true
+	end
+	return v
 end
 
 -- #272: the printed stores' array prediction is fully modeled by the visit-order count
@@ -14737,7 +14823,7 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		-- v12: integer constant keys interact with the compiler's array prediction (O-level dependent) and a padded
 		-- positional nil could overwrite them: no padding then (regress R016), unless every key lies outside the
 		-- padded slots (#272, Printer.arrayPadHitsKey)
-		local intKeys, seedAt, recordAt, recordsOnly = false, nil, nil, #items > 0
+		local intKeys, dynKeys, seedAt, recordAt, recordsOnly = false, false, nil, nil, #items > 0
 		local indexCount, predictsArray, indexedStore = 0, #items > 0, false
 		for n, it in items do
 			if not it.positional and not seedAt and Printer.scalarCtorKey(it.k) then
@@ -14750,6 +14836,8 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 			end
 			if not it.positional and it.k and it.k.t == "k" and it.k.kind == "number" then
 				intKeys = true
+			elseif not it.positional and it.k and it.k.t ~= "k" then
+				dynKeys = true
 			end
 			-- v16k read2 BT: indexSize needs only records and the exact numeric sequence 1..n (R22).
 			if not it.positional and it.k.t == "k" and it.k.kind == "number" and it.k.v == indexCount + 1 then
@@ -14799,6 +14887,17 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		-- retain the predecessor's empty-literal layout. Reads, captures, branches and
 		-- calls (including dynamic/reassigned callees) cannot use the no-padding path (R12-R15).
 		local legacyPad = #e.items == 0 and not seedKey
+		-- #254 (2107969): a positional-only split prefix without a seed key must still reserve the input's hash size;
+		-- with B 0 a later named store rehashed the array part away, and SETLIST growth then kept that order. Leading
+		-- `[1] = nil` fields count toward NEWTABLE's hash size but write array slot 1 (aux >= 1), so unlike `_ = nil`
+		-- they occupy no hash node; the positional items then overwrite slot 1.
+		local positionalPad = not seedKey and #items > 0
+		for _, it in items do
+			if not it.positional or it.v.multret then
+				positionalPad = false
+				break
+			end
+		end
 		-- v16k read2: Luau predicts later stores only for an empty printed initializer (AU).
 		-- Keep the metadata for assign's empty-literal replay, but not a nonempty literal.
 		-- v16k read2 BT: only a proven empty local declaration may credit prediction for a seed (R19).
@@ -14821,7 +14920,8 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 				predHash, predArr = 0, 0
 			end
 		end
-		if e.ntAux and e.ntAux > 0 and not (intKeys and Printer.arrayPadHitsKey(items, e.ntAux)) then
+		-- #254: a dynamic key may land in the padded slots too.
+		if e.ntAux and e.ntAux > 0 and not ((intKeys or dynKeys) and Printer.arrayPadHitsKey(items, e.ntAux)) then
 			local np, multret = 0, false
 			for _, it in items do
 				if it.positional then
@@ -14841,7 +14941,7 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		end
 		local hpad = 0
 		-- v16k read2: intKeys restricts positional nils, not hash padding with a repeated key (R8).
-		if e.ntB and e.ntB > 0 and (seedKey or legacyPad) then
+		if e.ntB and e.ntB > 0 and (seedKey or legacyPad or positionalPad) then
 			local nh = 0
 			for _, it in items do
 				if not it.positional then
@@ -14921,8 +15021,17 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 				end
 			end
 		end
-		local out = table.create(self:leadingArrayPad(e, items, hpad, fctx, intKeys and pad == 0 and not arrayField), "nil")
-		local splitPad, splitPadAt = self:splitArrayPad(e, items, predArr, hpad, fctx, intKeys and pad == 0 and not arrayField)
+		if intKeys and pad == 0 and not arrayField then
+			local keyed, keyedHpad = self:keyedPositionals(e, items, predArr, predHash, hpad, fctx)
+			if keyed then
+				items, hpad = keyed, keyedHpad
+			end
+		end
+		local out = table.create(positionalPad and hpad or 0, "[1] = nil")
+		-- #254: a dynamic key also suppresses trailing nils; leading and split nils are written before it.
+		local keyedPad = (intKeys or dynKeys) and pad == 0 and not arrayField
+		Printer.appendNils(out, self:leadingArrayPad(e, items, hpad, fctx, keyedPad))
+		local splitPad, splitPadAt = self:splitArrayPad(e, items, predArr, hpad, fctx, keyedPad)
 		-- v16k perf_c1 (AY): inside a speculative render the items are rendered once, at fctx.indent + 1
 		local spec = self.specTable and not e.reindented and not e.noSpec
 		local errors0 = self.errors
@@ -14973,7 +15082,7 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 			for _ = 1, hpad do
 				table.insert(out, "_ = nil")
 			end
-		elseif hpad > 0 and not seedAt then
+		elseif hpad > 0 and not seedAt and not positionalPad then
 			-- v16k read2: an empty/dynamic-only prefix inserts its first unconditional store's key last (R5).
 			reserveKey()
 		end
@@ -15863,7 +15972,8 @@ function Printer:noteHoistable(fctx, out, vars, values)
 		return
 	end
 	for _, v in values do
-		if (v.t == "table" and #v.items == 0) or v.t == "closure" or globalPath(v) then
+		if (v.t == "table" and #v.items == 0) or v.t == "closure" or globalPath(v)
+			or Printer.declTable(v) ~= v then -- #254: also a predicted `setmetatable({}, mt)` initializer
 			return
 		end
 	end
@@ -18197,6 +18307,7 @@ function Printer:assign(s, fctx, out)
 		if replay then
 			local allocation = table.clone(v)
 			allocation.items = {}
+			allocation.localDecl = not var or nil
 			local value = self:expr(allocation, fctx, 0)
 			if var then
 				var.lastUse = fctx.seq
@@ -18360,7 +18471,7 @@ function Printer:assign(s, fctx, out)
 				v = predicted
 			end
 		end
-		local str = self:expr(v, fctx, 0)
+		local str = self:expr(Printer.declTable(v), fctx, 0)
 		-- TableShape counts later stores only for a single bare initializer.
 		-- Group the RHS rather than rejoining unrelated locals or changing scope.
 		-- functionBody records prediction on the table, including setmetatable's
@@ -23505,6 +23616,7 @@ local runsCodeShared function Printer:dispatchBody(p, fctx) -- v16k modsplit: ca
 					local t2 = table.clone(ctor)
 					t2.predHash, t2.predArr = hn, an -- the stores re-create the size: no padding
 					t2.predLocalHash, t2.predShapeArr, t2.predUnmodeled = hn, an, false -- #272: exactEmptyPrediction
+					t2.localDecl = true -- #254: printed as the single-name `local tbl = ...` of the cglocal block
 					local init = st.values[1]
 					if init.t == "call" then
 						init = table.clone(init)

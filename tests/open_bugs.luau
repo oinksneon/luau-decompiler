@@ -10869,3 +10869,33 @@ local function make(flag, ...)
     return t
 end
 show("t2", make(false))
+
+--== R254_OPEN_dynamic_key_before_positionals
+-- #254 residual (variant of fuzz_r5 2109105, not gated): a dynamic key ([key(4)]) before the positional items of a
+-- split prefix with B 3, aux 5. Neither trailing nils (they would overwrite slot 4, R254_dynamic_key_trailing_nil) nor
+-- Printer.keyedPositionals (an unknown key may land at aux + 1 and rehash, R254_dynamic_key_rehash) is sound, so the
+-- literal keeps aux 3 and [4] rehashes inside the constructor. Fails normal / roblox at all levels; e06b24f passed O0/O1
+-- only because its unsound trailing nils were overwritten by the later SETLIST at 4.
+local count = 0
+local function key(k)
+    count += 1
+    return k
+end
+local function show(tag, t)
+    local keys = {}
+    for k, v in pairs(t) do
+        local ty = type(v)
+        keys[#keys + 1] = tostring(k) .. "=" .. (if ty == "table" or ty == "function" then ty else tostring(v))
+    end
+    local n = 0
+    for _ in ipairs(t) do
+        n += 1
+    end
+    print(tag, #t, rawlen(t), n, tostring((next(t))), table.concat(keys, ","), count)
+end
+local function run(flag)
+    local t = {{name = count, [key(4)] = flag, "a", "b", "c", draw = count, on = if flag then 8 else {id = 8}, false, off = nil, count}}
+    show("first", t[1])
+end
+run(true)
+run(false)
