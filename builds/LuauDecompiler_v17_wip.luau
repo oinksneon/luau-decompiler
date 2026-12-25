@@ -11582,6 +11582,33 @@ function Structurer:onlyJumpsTo(from, to, target)
 	return true
 end
 
+-- #203: may the span [other, limit) after a then-arm [ft, other) whose end jump goes to the loop's latch become its
+-- else part? `if c then A <jump latch> end B <latch>` is `if c then A else B end` exactly when B is entered only at
+-- `other` from the condition chain [cs, ft). True (keep the arm's `continue` and B flat) if a reachable block of the
+-- then-arm has any edge into B -- RF06's `if b then continue end` whose false edge falls into B -- or any other block
+-- outside the if enters B. Every edge counts: block successors (successors in analysis.luau) are both targets of
+-- conditional jumps, JUMP / JUMPX, LOADB's skip, the for-prep skips and the fall-through.
+function Structurer:thenEntersElse(cs, ft, other, limit)
+	local p = self.p
+	local pc = other
+	while pc < limit do
+		local bb = p.blockAt[pc]
+		if bb then
+			for _, pb in bb.preds do
+				local q = pb.start
+				if self.reachable[pb] and not (q >= other and q < limit) and not (q >= cs and q < ft and pc == other) then
+					return true
+				end
+			end
+			pc = bb.endPc
+		else
+			local i = p.code[pc]
+			pc += i and i.size or 1
+		end
+	end
+	return false
+end
+
 -- v16k fix_gij: can a statement over the blocks [from, to) that continues at `to` not express one of their exits? True
 -- if a reachable block there has a successor in (to, e] that neither leads where `to` leads (through jump-only blocks) nor
 -- is printed as a statement of its own (break / continue / a copy of a small return block: breakSeq, exitBlockStmts --
@@ -12053,14 +12080,17 @@ function Structurer:conditionalBody(out, b, e, ctx)
 			local x = jumpTarget(lastI)
 			-- v16j: a continue (including a CLOSEUPVALS + JUMP tail) exits the loop body, not an else-arm.
 			-- Keep it inside the then-region so a nested guard need not duplicate the remainder (regress RF06).
+			-- #203: only while something else enters the would-be else part (Structurer:thenEntersElse)
 			local loopContinue = self.loopExitRecovery and (x == ctx.cont or x == ctx.cont2)
+				and self:thenEntersElse(b.start, ft, other, x)
 			if x > other and x <= e and x ~= ctx.brk and not loopContinue then
 				thenEnd = lastI.pc
 				merge = x
 				if self.reachable[lastBlock] then
 					self:entered(x) -- v16k fix_gij: the then-branch's end jump continues there (F6 / F7)
 				end
-			elseif x > e and ctx.follows and ctx.follows[x] and x ~= ctx.brk and x ~= ctx.cont then
+			elseif x > e and ctx.follows and ctx.follows[x] and x ~= ctx.brk
+				and (x ~= ctx.cont or not self:thenEntersElse(b.start, ft, other, e)) then
 				-- the then-branch jumps to where the enclosing region continues: everything after this
 				-- if (up to the end of the region) is effectively its else-branch
 				thenEnd = lastI.pc

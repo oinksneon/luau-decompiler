@@ -2881,6 +2881,168 @@ end
 local b = 3 < M.N(2)
 print(a, b)
 
+--== S203_numeric_for_ladder_not_continue
+-- #203: an if/elseif/else ladder ending at the loop latch prints as if/else, not continue (R092's shape)
+--@ configs: O1g1 O2g0 O2g1 O2g2
+--@ absent: continue
+--@ present: elseif
+local LOG = {}
+local function log(...) LOG[#LOG + 1] = table.concat({...}, ",") end
+local function h(a, b) log("h", a, b) return (a + b) % 3 == 0 end
+local g = 2
+for i = 1, 6 do
+	log("top", i)
+	if h(i, 1) or h(i, g) then
+		if h(i, 2) then
+			log("a", i)
+		elseif h(i, 3) then
+			log("b", i)
+			g += 1
+		else
+			if g < i then
+				log("lt")
+			elseif h(g, i) then
+				log("c")
+			elseif g == i then
+				log("eq")
+			end
+		end
+	elseif math.abs(i - g) <= 2 then
+		log("q", i)
+	end
+end
+print(table.concat(LOG, " "))
+
+--== S203_forin_ladder_not_continue
+-- #203: generic for: nested else arm and sibling elseif / else stay nested
+--@ configs: O1g1 O2g0 O2g1 O2g2
+--@ absent: continue
+--@ present: else
+local LOG = {}
+local function log(...) LOG[#LOG + 1] = table.concat({...}, ",") end
+local function h(a, b) log("h", a, b) return (a * b) % 4 == 1 end
+for k, v in ipairs({3, 5, 7, 9, 11}) do
+	if h(k, v) then
+		if h(v, 2) then
+			log("x", k)
+		else
+			log("y", k)
+			if h(k, 3) then
+				log("z")
+			end
+		end
+	elseif h(v, k + 1) then
+		log("w", v)
+	else
+		log("o", v)
+	end
+end
+print(table.concat(LOG, " "))
+
+--== S203_while_ladder_not_continue
+-- #203: while loop: the ladder before the latch prints as if/elseif/else
+--@ configs: O1g1 O2g0 O2g1 O2g2
+--@ absent: continue
+--@ present: elseif
+local LOG = {}
+local function log(...) LOG[#LOG + 1] = table.concat({...}, ",") end
+local function h(a, b) log("h", a, b) return (a + b) % 3 == 0 end
+local g, n = 2, 0
+while n < 6 do
+	n += 1
+	log("top", n)
+	if h(n, 1) or h(n, g) then
+		if h(n, 2) then
+			log("a", n)
+		elseif h(n, 3) then
+			log("b", n)
+			g += 1
+		else
+			if g < n then
+				log("lt")
+			elseif h(g, n) then
+				log("c")
+			elseif g == n then
+				log("eq")
+			end
+		end
+	elseif math.abs(n - g) <= 2 then
+		log("q", n)
+	end
+end
+print(table.concat(LOG, " "))
+
+--== S203_repeat_ladder_until_local_not_continue
+-- #203: repeat-until: nested ladder with an arm local and a variable read by until; no continue
+--@ configs: O1g1 O2g0 O2g1 O2g2
+--@ absent: continue
+--@ present: until
+local LOG = {}
+local function log(...) LOG[#LOG + 1] = table.concat({...}, ",") end
+local function h(a, b) log("h", a, b) return (a + b) % 3 == 0 end
+local g, n = 2, 0
+repeat
+	n += 1
+	local r
+	if h(n, 1) or h(n, g) then
+		if h(n, 2) then
+			r = n * 2
+			log("a", r)
+		elseif h(n, 3) then
+			local tmp = n + 10
+			r = tmp
+			log("b", tmp)
+			g += 1
+		else
+			if g < n then
+				r = -1
+				log("lt")
+			elseif h(g, n) then
+				r = 3
+				log("c")
+			else
+				r = 0
+			end
+		end
+	elseif math.abs(n - g) <= 2 then
+		r = 100
+		log("q", n)
+	else
+		r = n
+	end
+until r > 50 or n >= 8
+print(table.concat(LOG, " "), n)
+
+--== S203_rf06_nested_guard_keeps_continue
+-- #203: control: the inner `if b % 2 == 0 then continue end` enters the code after the outer if, so that
+-- code is not an else part and the source's continue stays (regress R068_RF06)
+--@ configs: O1g1 O2g0 O2g1 O2g2
+--@ present: continue
+local LOG, saved = {}, {}
+local function log(...)
+	local a = table.pack(...)
+	for i = 1, a.n do a[i] = tostring(a[i]) end
+	LOG[#LOG + 1] = table.concat(a, ",", 1, a.n)
+end
+for k in {1, 2, 3, 4} do
+	local a, b = k, k + 10
+	a = a + 0
+	saved[#saved + 1] = function(d) a += d return a, b end
+	if k >= 2 then
+		b = a
+		if b % 2 == 0 then
+			continue
+		end
+	end
+	local s = string.format("%d-%s", a, tostring(b > 2))
+	log(s:upper(), #s, s:sub(1, 2) .. "|" .. s:rep(2, ","), s < "m")
+	local t = string.format("%d:%g", b, a / 2)
+	log(t:lower(), t:sub(1, 1), t:rep(2, ":"), a + b)
+	saved[#saved + 1] = function(d) a += d return a, b end
+end
+for _, f in saved do log(f(1)) log(f(2)) end
+print(table.concat(LOG, "\n"))
+
 --== RD2A_01_SV07_repeat_with_captured_locals
 -- read1 survey #2a (SV07): a repeat whose body locals are captured printed as `while true do .. if c then break end end`
 --@ configs: O0g2 O1g2 O2g2
