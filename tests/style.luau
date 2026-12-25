@@ -4897,3 +4897,248 @@ local z, t = 0, {}
 function t.m() return z end
 function t:n() return self.m() end
 return t, z
+
+--== S257_fuzz_r3b_67_staged_prefix_stays_structured
+-- #257 structure control: fuzz_r3b seed 67's main2 at O2g2 goes through Structurer:stageForward with an inlined
+-- operand prefix whose locals are read only inside their staged blocks. The first #262 head refused that staging and
+-- the function fell back to the state machine; it must stay structured.
+--@ configs: O2g2
+--@ absent: _pc
+local LOG = {}
+local function esc(s)
+	local o = {}
+	for i = 1, #s do
+		local b = string.byte(s, i)
+		o[i] = if b >= 32 and b < 127 and b ~= 92 then string.char(b) else "\\" .. b
+	end
+	return table.concat(o)
+end
+local function fmt(v)
+	local t = type(v)
+	if t == "number" then
+		if v ~= v then
+			return "nan"
+		end
+		return string.format("%.17g", v)
+	elseif t == "string" then
+		return "'" .. esc(v) .. "'"
+	elseif t == "vector" then
+		return string.format("v(%.9g,%.9g,%.9g)", v.x, v.y, v.z)
+	elseif t == "table" then
+		local id = rawget(v, "id")
+		return if id ~= nil then "T" .. tostring(id) else "tbl"
+	elseif t == "boolean" or t == "nil" then
+		return tostring(v)
+	end
+	return t
+end
+local function log(...)
+	local n = select("#", ...)
+	local p = {}
+	for i = 1, n do
+		p[i] = fmt((select(i, ...)))
+	end
+	LOG[#LOG + 1] = table.concat(p, " ")
+end
+function glog(...)
+	log(...)
+end
+local function T(x)
+	log("T", x)
+	return x
+end
+function GT(x)
+	log("GT", x)
+	return x
+end
+local function E(e)
+	if type(e) == "table" then
+		return rawget(e, "code") or "tbl"
+	end
+	return (string.gsub(tostring(e), "^[^\n]-:%d+: ", ""))
+end
+local function R(ok, ...)
+	if ok then
+		return ok, ...
+	end
+	return ok, E((...))
+end
+local D = {3, -2, 0.5, 7, 0, 10, -7, 2, 1, 4}
+local SD = {"abc", "Hello", "", "x y", "a\0b", "end"}
+local KC = 0
+local function K(k)
+	KC += 1
+	log("K", k)
+	return k
+end
+local MT = {}
+local VID = 0
+local function V(n)
+	VID += 1
+	return setmetatable({n = n, id = VID}, MT)
+end
+local function N(x)
+	if type(x) == "table" then
+		return rawget(x, "n")
+	end
+	return x
+end
+MT.__add = function(a, b) log("__add", N(a), N(b)) return V(N(a) + N(b)) end
+MT.__sub = function(a, b) log("__sub", N(a), N(b)) return V(N(a) - N(b)) end
+MT.__mul = function(a, b) log("__mul", N(a), N(b)) return V(N(a) * N(b)) end
+MT.__div = function(a, b) log("__div", N(a), N(b)) return V(N(a) / N(b)) end
+MT.__mod = function(a, b) log("__mod", N(a), N(b)) return V(N(a) % N(b)) end
+MT.__idiv = function(a, b) log("__idiv", N(a), N(b)) return V(N(a) // N(b)) end
+MT.__pow = function(a, b) log("__pow", N(a), N(b)) return V(N(a) ^ N(b)) end
+MT.__unm = function(a) log("__unm", N(a)) return V(-N(a)) end
+MT.__concat = function(a, b) log("__concat", N(a), N(b)) return tostring(N(a)) .. "&" .. tostring(N(b)) end
+MT.__len = function(a) log("__len", N(a)) return 2 * N(a) end
+MT.__eq = function(a, b) log("__eq", N(a), N(b)) return N(a) == N(b) end
+MT.__lt = function(a, b) log("__lt", N(a), N(b)) return N(a) < N(b) end
+MT.__le = function(a, b) log("__le", N(a), N(b)) return N(a) <= N(b) end
+MT.__call = function(self, x, y) log("__call", N(self), x, y) return N(self) + (x or 0), "c" end
+MT.__index = function(t, k) log("__index", k) if k == "dbl" then return 2 * rawget(t, "n") end return nil end
+MT.__newindex = function(t, k, v) log("__newindex", k, v) rawset(t, k, v) end
+MT.__iter = function(t)
+	local i = 0
+	return function()
+		i += 1
+		if i <= 3 then
+			return i, rawget(t, "n") * i
+		end
+		return nil
+	end
+end
+local BASEC = {greet = function(self, x) log("greet", rawget(self, "id"), x) return "hi" .. tostring(x) end, kind = "base"}
+local MIDC = setmetatable({mid = function(self) return "mid" end}, {__index = BASEC})
+local FNC = setmetatable({}, {__index = function(t, k) log("FNC.__index", k) return MIDC[k] end})
+local function C(id)
+	return setmetatable({id = id}, {__index = FNC})
+end
+local BASE = D[2] + D[4]
+local ACC = 0
+local TBL = {}
+local CL = {}
+local CT = {0, 0, 0}
+local CS = {s = ""}
+local function BUMP(d)
+	ACC += d
+	return ACC
+end
+local g1 = D[7]
+local g2 = D[5]
+local g3 = D[10]
+local gs4 = SD[4]
+local go5 = V(D[8])
+local go6 = V(D[10])
+local function h7(h7_a)
+	local t8 = (h7_a ~= h7_a and (h7_a - h7_a) or h7_a)
+	log("h7", t8)
+	return t8 + h7_a
+end
+local function h9(h9_a, h9_b, h9_c)
+	return math.max(h9_a, h9_b) + bit32.band(math.floor(math.abs(h9_a)) % 1024, 7)
+end
+local function h10(h10_a, h10_b, h10_c)
+	local t11 = h7(h10_a)
+	glog("h10", t11)
+	return t11 + h10_a
+end
+local function h12(h12_a)
+	return h10(math.ceil(h12_a / 2), (select("#", h12_a, h12_a)), (if h12_a >= h12_a then 0.1 else -1)) * 2 - h7(h12_a)
+end
+local function h13(h13_a)
+	if h13_a > h13_a then
+		return true
+	end
+	glog("h13")
+	return h13_a == h13_a
+end
+local function h14(h14_a, h14_b)
+	log("h14", h14_a, h14_b)
+end
+local function h15(h15_a, h15_b, h15_c)
+	local t16 = (if h13(0.5) then h15_c else h10(h15_b, h15_c, h15_c))
+	glog("h15", t16)
+	return t16 + h15_a
+end
+log("\xB1ve", (h15(g3, (GT(g2) // -3), g3) - g1))
+local v17 = g3
+log((math.sign((0xff - v17)) - v17) >= h12(g3))
+g3 = if (if not h13(g1) then g2 else h12(g2)) <= ((h15(g3, g3, g1) + h7(g1)) - h10(1, v17, h15(g3, g3, v17))) then (h9(1, v17, GT(12.75)) + h15(g1, (g1 - v17), 3)) else g3
+local function main1(a, b, c, s)
+	local h18 = function(h18_a, h18_b)
+		return h15(h18_a, 1, h18_a) * 2 - h9(h9(h18_b, 0.5, 100), h7(0), h18_a)
+	end
+	local h19 = function(h19_a, h19_b)
+		local s20 = h7(0)
+		for i21 = 1, 1 do
+			s20 = (s20 + h19_a * i21) % 1000
+			if s20 > 5 then
+				break
+			end
+		end
+		return s20
+	end
+	h15(b, (bit32.band(math.floor((a + g1)) % 256, 0x0f) % 3), (if not h13(b) then 0.5 else (h19(g2, v17) - h18(a, 1))))
+	for i, v in go6 do
+		log("iter", i, v)
+	end
+	local t22 = {1, 2, 3}
+	t22[1], t22[0 % 3 + 1] = t22[3], GT(v17)
+	log(t22[1], t22[2], t22[3])
+	log(bit32.bor(2, 8), ('a.b.c'):len(), bit32.extract(2, 0, 2))
+	log(-100)
+	log(v17, s)
+	return h15(v17, g1, h9((if (-100 ~= g3 and g2 == a) then 3.14159 else h7(g3)), b, 0.5))
+end
+local function main2(a, b, c, s)
+	local function h23(h23_a, h23_b)
+		return h23_a * 2 + BASE
+	end
+	local function h24(h24_a, h24_b)
+		return h24_a .. "-" .. string.rep("ab", h24_b % 3)
+	end
+	if h13(a) then
+	elseif h13(0, T(0)) then
+	end
+	for i25 = 1, math.min(3, 4) do
+		local cf26 = function(p27)
+			b %= 0.5
+			b = b % 1000
+			log(b)
+			h14(h7(p27), p27)
+			return h9(100, h23(g2, c), 3)
+		end
+		CL[#CL + 1] = cf26
+		local t28 = {}
+		for i29 = 1, 6 do
+			if i29 % 2 ~= 0 then
+				t28[i29] = i29 * (1.5 % 0.5)
+			end
+		end
+		log(#t28, select("#", table.unpack(t28)))
+		for k, v in ipairs(t28) do log("ip", k, v) end
+		local v30 = h23(b, math.floor(h10(a, 2, g3)))
+	end
+	local t31 = {a = {(b + (if 1024 >= -1 then 0b101 else 0.1)), math.clamp((a < 1e-3 and a or g1), -5, 5)}, ["export"] = c, {h15(h7(2), g3, v17), nil}, f = tostring(0b101) .. [[%d%s%%]]}
+	log(#t31.a, t31["export"], #t31[1], t31.f, #t31)
+	log(h7(a), "[[x]]", tostring(h12(g3)), ((h13(g3) and (h13(g3) and h13(b))) and bit32.band(math.floor(h23(a, (if b == 12.75 then g1 else g1))) % 256, 0x0f) or 1.5))
+	local t32 = table.create(4, -math.min(v17, g1, 3))
+	t32[6] = nil
+	local t32b = table.move(t32, 1, 4, 2, table.clone(t32))
+	log(#t32, #t32b, t32b[1], t32b[5], table.isfrozen(t32))
+	table.clear(t32)
+	log(#t32, next(t32) == nil)
+	return 1_000
+end
+log("main1", R(pcall(main1, D[3], D[3], D[3], SD[3])))
+log("main1", R(pcall(main1, D[1], D[9], D[4], SD[4])))
+log("main2", R(pcall(main2, D[7], D[1], D[1], SD[3])))
+log("main2", R(pcall(main2, D[10], D[6], D[7], SD[4])))
+log("main2", R(pcall(main2, D[4], D[4], D[5], SD[6])))
+for i = 1, #CL do
+	log("CL", i, CL[i](i))
+end
+log("end", ACC, KC, #TBL, CT[1], CT[2], CT[3], CS.s)
+print(table.concat(LOG, "\n"))
