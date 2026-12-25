@@ -8921,3 +8921,30 @@ The nine **XFAIL** rows were `dv` (closed #49), `guards` (#100), `logic` (#99), 
 | deinline_methods | O2g2 | 512 | 2.138 | 2.121 | 2.003 | 2.004 |
 
 </details>
+
+## [Run 51769929244 · attempt 1](https://github.com/oinksneon/luau-decompiler/actions/runs/51769929244/attempts/1)
+
+- Base: `builds/LuauDecompiler_v16j_verified.luau` @ `4a6e8710bf98076bffd414716ebe78dbb06c2d77` (sha256 `9f81ae725d84`)
+- Candidate: `4a6e8710bf98076bffd414716ebe78dbb06c2d77:builds/LuauDecompiler_v17_wip.luau` @ `4a6e8710bf98076bffd414716ebe78dbb06c2d77` (sha256 `6baa31f3eebd`)
+
+| Family | Config | Max n | CPU p base | CPU p cand | CPU q | Bytes p base | Bytes p cand | Output | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| split_setlist | O1g1 | 1000 | 1.081 | 1.078 | 1.097 | 0.999 | 0.999 | same | PASS  |
+| split_setlist | O2g1 | 1000 | 1.042 | 1.019 | 1.069 | 0.999 | 0.999 | same | PASS  |
+| split_setlist_tail | O1g1 | 20000 | 1.032 | 1.035 | 0.942 | 1.066 | 1.066 | same | PASS  |
+| split_setlist_tail | O2g1 | 20000 | 1.025 | 1.037 | 0.975 | 1.066 | 1.066 | same | PASS  |
+
+<details><summary>Per-doubling ratios</summary>
+
+| Family | Config | n | CPU base | CPU cand | Bytes base | Bytes cand |
+|---|---|---:|---:|---:|---:|---:|
+| split_setlist | O1g1 | 500 | 2.117 | 2.077 | 1.999 | 1.999 |
+| split_setlist | O1g1 | 1000 | 2.115 | 2.147 | 1.999 | 1.999 |
+| split_setlist | O2g1 | 500 | 1.987 | 1.935 | 1.999 | 1.999 |
+| split_setlist | O2g1 | 1000 | 2.132 | 2.124 | 1.999 | 1.999 |
+| split_setlist_tail | O1g1 | 10000 | 1.958 | 2.018 | 2.030 | 2.030 |
+| split_setlist_tail | O1g1 | 20000 | 2.135 | 2.081 | 2.160 | 2.160 |
+| split_setlist_tail | O2g1 | 10000 | 2.027 | 2.014 | 2.030 | 2.030 |
+| split_setlist_tail | O2g1 | 20000 | 2.042 | 2.090 | 2.160 | 2.160 |
+
+</details>
