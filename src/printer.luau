@@ -515,6 +515,266 @@ function Printer.singleArrayField(e)
 	return nil
 end
 
+-- #272: trailing positional nils write only slots np+1..ntAux, so an integer key outside
+-- that range survives them. Without positional items they would also turn off indexSize (R016).
+function Printer.arrayPadHitsKey(items, ntAux)
+	local np = 0
+	for _, it in items do
+		if it.positional then
+			np += 1
+		end
+	end
+	if np == 0 then
+		return true
+	end
+	for _, it in items do
+		local k = not it.positional and it.k
+		if k and (k.t ~= "k" or (k.kind == "number" and not (k.v <= np or k.v > ntAux))) then
+			return true -- a dynamic key may land in the padded range; a NaN key compares false both ways
+		end
+	end
+	return false
+end
+
+-- #272: TableShape sizes an empty printed literal from its later stores. Credit that
+-- prediction only when the printed stores were fully modeled and reproduce both input
+-- sizes; otherwise the literal is padded, which makes it nonempty, and Luau then predicts
+-- neither part. This also refuses an over-prediction (an inlined or loop store, a store
+-- after reassignment of the same local).
+-- Luau counts only identifier fields (predLocalHash, not `t["!"]`) and numeric keys in
+-- visit order, including a short `for i = 1, K` loop index (predShapeArr).
+function Printer.exactEmptyPrediction(e)
+	local predHash, predArr = e.predLocalHash or 0, e.predShapeArr or 0
+	if not e.predUnmodeled and predArr == (e.ntAux or 0) and encodedHashSize(predHash) == (e.ntB or 0) then
+		return predHash, predArr
+	end
+	return 0, 0
+end
+
+-- #272: the printed stores' array prediction is fully modeled by the visit-order count
+-- (no predicting `for i = 1, K` loop index adds or suppresses slots).
+function Printer.shapeArrayExact(v)
+	return (v.predShapeArr or 0) == (v.predLocalArr or 0)
+end
+
+-- #272: how the later write of register r at flat index m relates to the table r got at
+-- statement st (flat index n), following otherWeb in Printer:assign. "same": the printed local is
+-- reassigned (one web, or a write the printer keeps on that local: dispatch, an open by-reference
+-- capture, a deeper block, a live debug local, or a value that reads r), and TableShape keeps
+-- counting its stores. "next": another local (a sequential web in st's block, or after it ended).
+-- "nested": a nested local shadows st's until the end of the write's block. nil when unknown. scope[k] = { depth, last flat index of k's statement list }.
+function Printer.reassignKind(p, fctx, flat, scope, n, m, r)
+	local st, x = flat[n], flat[m]
+	local old = p.webOf and st.pc and p.webOf(st.pc, r)
+	local new = old and x.pc and p.webOf(x.pc, r)
+	if not new then
+		return nil
+	elseif new == old then
+		return "same"
+	elseif not (p.websSequential and p.websSequential(old, new)) then
+		return nil
+	elseif m > scope[n][2] then
+		return "next" -- st's block has ended
+	elseif scope[m][1] ~= scope[n][1] then
+		-- A deeper block: otherWeb (D2b) declares a nested local, shadowing st's only until that block
+		-- ends, when the new web stays inside the block's pc range, as do r's other definitions there,
+		-- and none of its keep-the-local guards applies. Never "same" across block depths.
+		local rng = scope[m][3]
+		local lo, hi
+		if rng and p.webSpan then
+			lo, hi = p.webSpan(new)
+		end
+		if not fctx.dispatch and lo and hi and lo >= rng[1] and hi < rng[2] and fctx:defsWithin(r, rng[1], rng[2])
+			and not (p.refCaptured and p.refCaptured[r]) and not liveLocvar(p, r, x.pc)
+			and not (x.t == "assign" and x.values and MENTIONS_REG(x.values, r)) then
+			return "nested"
+		end
+		return nil
+	elseif fctx.dispatch or (p.refCaptured and p.refCaptured[r] and (not p.capOpenAt or p.capOpenAt(r, x.pc)))
+		or liveLocvar(p, r, x.pc) or (x.t == "assign" and x.values and MENTIONS_REG(x.values, r)) then
+		return "same"
+	end
+	return "next"
+end
+
+-- #272: `t.k op= v` / `t[k] op= v`, printed as a compound assignment (as in Printer:assign),
+-- which TableShape never counts.
+function Printer.compoundStore(x, tg)
+	local v = x.t == "assign" and #x.targets == 1 and #x.values == 1 and x.values[1]
+	return v and v.t == "bin" and COMPOUND[v.op] and eqExpr(v.l, tg) or false
+end
+
+-- #272: an empty sized literal's identifier stores name more distinct keys than the input's hash
+-- size (B) holds: the input had some of them bracketed (`t["q"]`), which TableShape never counts.
+-- Bracket the stores of the excess keys, latest first, skipping a key that names a function
+-- (`function t.k()` keeps its debug name). Applied only when enough keys can be bracketed to
+-- reach B exactly. Returns the identifier key count TableShape then predicts.
+function Printer.shapeHashBrackets(chunk, keyOrder, keyStores, named, ntB)
+	local fits = ntB == 0 and 0 or 2 ^ (ntB - 1)
+	if encodedHashSize(fits) ~= ntB then
+		return named
+	end
+	local picked = {}
+	for n = #keyOrder, 1, -1 do
+		if named - #picked <= fits then
+			break
+		end
+		local key, closure = keyOrder[n], false
+		for _, st in keyStores[key] do
+			local v = st.x.values and st.x.values[1]
+			closure = closure or (v and v.t == "closure")
+		end
+		if not closure then
+			table.insert(picked, key)
+		end
+	end
+	if named - #picked > fits or encodedHashSize(named - #picked) ~= ntB then
+		return named
+	end
+	for _, key in picked do
+		for _, st in keyStores[key] do
+			st.tg.shapeBracket = true
+		end
+	end
+	return named - #picked
+end
+
+-- #272: TableShape predicts `t[i]` in `for i = 1, K do` as K array slots when nothing predicted
+-- the array yet. It reads the AST: start and limit must be numeric literals (1 and 1..16) and the
+-- step must be omitted. Any other operand prints as an expression or an explicit step, which Luau
+-- never predicts. Returns K, or nil.
+function Printer.shapeLoopBound(s)
+	local a, b, c = s.start, s.limit, s.step
+	if a and b and c and c.t == "k" and c.kind == "number" and c.v == 1
+		and a.t == "k" and a.kind == "number" and a.v == 1
+		and b.t == "k" and b.kind == "number" and b.v >= 1 and b.v <= 16 then
+		return math.floor(b.v)
+	end
+	return nil
+end
+
+-- #272: map each statement to the numeric loops around it (innermost last). Statements
+-- outside every loop have no entry.
+function Printer.shapeLoopsOf(stmts)
+	local loopsOf = {}
+	local function walk(list, loops)
+		for _, st in list do
+			local inner = loops
+			if loops then
+				loopsOf[st] = loops
+			end
+			if st.t == "fornum" then
+				inner = loops and table.clone(loops) or {}
+				table.insert(inner, { reg = st.reg, bound = Printer.shapeLoopBound(st) })
+			end
+			for _, k in { "thenB", "elseB", "body" } do
+				if type(st[k]) == "table" then
+					walk(st[k], inner)
+				end
+			end
+		end
+	end
+	walk(stmts, nil)
+	return loopsOf
+end
+
+-- #272: TableShape's visit-order array prediction after one more store `t[key]` (target tg),
+-- given the printed loops around it. Luau predicts from the loop variable itself only
+-- (AstExprLocal), never from a copy. For an empty sized literal (events ~= nil) each store that
+-- can predict is recorded, so Printer.shapeArrayParens can suppress the wrong ones.
+function Printer.shapeArrayStore(key, loops, arr, tg, events)
+	if key.t == "k" then
+		if key.kind == "number" and key.v == key.v then
+			if events then
+				table.insert(events, { k = key.v, tg = tg })
+			end
+			if key.v == arr + 1 then
+				arr += 1
+			end
+		end
+		return arr
+	end
+	for i = #loops, 1, -1 do
+		local loop = loops[i]
+		if key.t == "reg" and loop.reg == key.r then
+			if loop.bound then
+				if events then
+					table.insert(events, { bound = loop.bound, tg = tg })
+				end
+				if arr == 0 then
+					arr = loop.bound
+				end
+			end
+			return arr
+		end
+	end
+	return arr
+end
+
+-- #272: when Luau's prediction from the printed stores misses the input's array size (aux), print
+-- `t[(k)]` for the stores that predict wrongly: a parenthesized index is no constant number or loop
+-- variable for TableShape, and only that one store changes. TableShape credits the first loop store
+-- (only while nothing is predicted) and each constant k == arr + 1. Each predicting store is tried
+-- as the first one kept: every store before it that would predict is suppressed, and so is every
+-- later store that would push the count past aux. The first choice whose kept stores reproduce aux
+-- exactly is applied; otherwise nothing changes and the literal is padded as before.
+-- Returns the array size Luau then predicts.
+function Printer.shapeArrayParens(events, natural, aux)
+	if natural == aux then
+		return natural
+	end
+	local function replay(first)
+		local arr, marks = 0, {}
+		for n, ev in events do
+			local keep
+			if n < first then
+				keep = ev.k and ev.k ~= arr + 1 -- a constant that predicts nothing now stays
+			elseif ev.k then
+				keep = ev.k <= aux
+				if keep and ev.k == arr + 1 then
+					arr += 1
+				end
+			else
+				keep = arr > 0 or ev.bound <= aux
+				if keep and arr == 0 then
+					arr = ev.bound
+				end
+			end
+			if not keep then
+				if not ev.tg then
+					return nil
+				end
+				table.insert(marks, ev.tg)
+			end
+		end
+		return arr == aux and #marks > 0 and marks or nil
+	end
+	-- A kept first store starts the count from zero: k == 1, or a loop bound within aux (with aux 0,
+	-- every predicting store is suppressed). The earliest event giving a start value dominates later
+	-- ones with the same start, so at most 17 replays run (linear in the stores).
+	local seen = {}
+	for first = 1, #events + 1 do
+		local ev, start = events[first], nil
+		if ev then
+			start = (ev.k == 1 and 1) or (not ev.k and ev.bound <= aux and ev.bound) or nil
+		elseif aux == 0 then
+			start = 0
+		end
+		if not start or seen[start] then
+			continue
+		end
+		seen[start] = true
+		local marks = replay(first)
+		if marks then
+			for _, tg in marks do
+				tg.shapeParen = true
+			end
+			return aux
+		end
+	end
+	return natural
+end
+
 -- v16k read2: a split prefix may reserve its first following store's key only before any
 -- observable use. Stay within the straight-line block and exclude shared by-reference locals (R5).
 function Printer:seedConstructors(stmts, p)
@@ -759,8 +1019,11 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 			self.fixfMemberOf = e.obj -- v16k fix_wx: preserve trust for a plain member read.
 		end
 		local obj = self:prefix(e.obj, fctx)
-		if key.t == "k" and key.kind == "string" and isIdent(key.v) then
+		if key.t == "k" and key.kind == "string" and isIdent(key.v) and not e.shapeBracket then
 			return obj .. "." .. key.v
+		end
+		if e.shapeParen then -- #272: not a loop variable for TableShape (shapeArrayParens)
+			return obj .. "[(" .. self:expr(key, fctx, 0) .. ")]"
 		end
 		return obj .. "[" .. self:expr(key, fctx, 0) .. "]"
 	elseif t == "call" then
@@ -1014,7 +1277,8 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		-- indices afterwards, so contents are unchanged but #t with holes matches (regress R010 forced)
 		local pad = 0
 		-- v12: integer constant keys interact with the compiler's array prediction (O-level dependent) and a padded
-		-- positional nil could overwrite them: no padding then (regress R016)
+		-- positional nil could overwrite them: no padding then (regress R016), unless every key lies outside the
+		-- padded slots (#272, Printer.arrayPadHitsKey)
 		local intKeys, seedAt, recordAt, recordsOnly = false, nil, nil, #items > 0
 		local indexCount, predictsArray, indexedStore = 0, #items > 0, false
 		for n, it in items do
@@ -1081,13 +1345,25 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		-- Keep the metadata for assign's empty-literal replay, but not a nonempty literal.
 		-- v16k read2 BT: only a proven empty local declaration may credit prediction for a seed (R19).
 		-- Keep the observable/unproved legacy path unchanged; reassignment repair is separate CC work.
-		local predHash = legacyPad and (e.predHash or 0) or (e.localPrediction and e.predLocalHash) or 0
-		local predArr = legacyPad and (e.predArr or 0) or (e.localPrediction and e.predLocalArr) or 0
-		-- v16k read2 R29: a target-selected actual local can use prediction instead of a new explicit seed reservation.
-		if self.chunk.btTargetOnly and e.btNaturalInit then
-			predHash, predArr = e.btPredHash or 0, e.btPredArr or 0
+		-- #272: an empty literal keeps its credit only when it reproduces the input sizes exactly
+		-- (exactEmptyPrediction for the legacy literal; the btTargetOnly retry applies the same parity).
+		local predHash, predArr = 0, 0
+		if legacyPad then
+			predHash, predArr = Printer.exactEmptyPrediction(e)
+		elseif e.localPrediction then
+			predHash, predArr = e.predLocalHash or 0, e.predLocalArr or 0
 		end
-		if e.ntAux and e.ntAux > 0 and not intKeys then
+		-- v16k read2 R29: a target-selected actual local can use prediction instead of a new explicit seed reservation.
+		if self.chunk.btTargetOnly and e.btNaturalInit and not legacyPad then
+			predHash, predArr = e.btPredHash or 0, e.btPredArr or 0
+			-- #272: a seeded empty local keeps that credit only when its stores are modeled and Luau's
+			-- prediction then reproduces both input sizes (an unrolled loop may still differ).
+			if not (Printer.shapeArrayExact(e) and (e.predShapeArr or 0) == (e.ntAux or 0)
+				and encodedHashSize(predHash) == (e.ntB or 0) and not e.predUnmodeled) then
+				predHash, predArr = 0, 0
+			end
+		end
+		if e.ntAux and e.ntAux > 0 and not (intKeys and Printer.arrayPadHitsKey(items, e.ntAux)) then
 			local np, multret = 0, false
 			for _, it in items do
 				if it.positional then
@@ -1101,8 +1377,8 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 				pad = e.ntAux - np
 			end
 		end
-		-- v16k read2: array padding makes the emitted literal nonempty too; Luau then predicts neither part (AU).
-		if pad > 0 and not legacyPad then
+		-- v16k read2: array padding makes the emitted literal nonempty too; Luau then predicts neither part (AU, #272).
+		if pad > 0 then
 			predHash, predArr = 0, 0
 		end
 		local hpad = 0
@@ -1120,11 +1396,16 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 				hpad = math.max(0, target - nh)
 			end
 		end
-		-- v12o: padding is only ever needed for items that were split off into later stores, at most one per
+		-- v12o: padding is normally needed only for items split off into later stores, at most one per
 		-- instruction; a larger request comes from corrupt NEWTABLE operands and must not blow up memory
 		-- (robust regression RB001: aux = 2^30 -> a billion nils)
 		do
+			-- #272: an empty literal (seeded or not) drops both paddings when either exceeds the cap; one
+			-- side alone would only turn off the prediction that sizes the other.
 			local limit = (fctx.p and fctx.p.sizecode) or 0
+			if #e.items == 0 and (pad > limit or hpad > limit) then
+				pad, hpad = 0, 0 -- #272: one-sided padding of an empty literal (seeded or not) only turns off its prediction
+			end
 			if pad > limit then
 				pad = 0
 			end
@@ -1735,9 +2016,23 @@ function Printer:functionBody(p, fctx)
 	-- what the printed code will let it predict, so constructor padding is only added when still needed.
 	do
 		local flat, lastStore, uncertainStore = {}, {}, {}
-		local function walk(list, loop)
+		local hasLoop = false -- #272
+		local scope = {} -- #272: per flat index, { depth, last flat index of its list, pc range of its block }
+		local function walk(list, loop, depth, rng)
+			local entries = {}
 			for _, st in list do
 				table.insert(flat, st)
+				local entry = { depth or 0, 0, rng }
+				scope[#flat] = entry
+				table.insert(entries, entry)
+				if st.t == "assign" then
+					for _, target in st.targets do
+						if target.t == "index" then
+							target.shapeBracket, target.shapeParen = nil, nil
+						end
+					end
+				end
+				hasLoop = hasLoop or st.t == "fornum"
 				if st.t == "assign" then
 					for _, target in st.targets do
 						if target.t == "index" and target.obj.r ~= nil then
@@ -1753,13 +2048,18 @@ function Printer:functionBody(p, fctx)
 				end
 				for _, k in { "thenB", "elseB", "body" } do
 					if type(st[k]) == "table" then
-						walk(st[k], loop or st.t == "fornum" or st.t == "forin")
+						walk(st[k], loop or st.t == "fornum" or st.t == "forin", (depth or 0) + 1,
+							st.s and st.m and { st.s, st.m } or nil)
 					end
 				end
 			end
+			for _, entry in entries do
+				entry[2] = #flat
+			end
 		end
 		walk(stmts)
-		local captured
+		-- #272: both are built on the first sized initializer only.
+		local captured, shapeLoops
 		for n, st in flat do
 			local tv = st.t == "assign" and #st.targets == 1 and st.targets[1].t == "reg" and #st.values == 1 and st.values[1]
 			local shapeOnly = false
@@ -1785,6 +2085,14 @@ function Printer:functionBody(p, fctx)
 				local nk, namedHash, localArr, maxArray, extra, namedStores = 0, 0, 0, 0, false, true
 				local lastNamedHashPc
 				local unsized = tv.ntB == 0 and tv.ntAux == 0 and #tv.items == 0
+				local shapeArr, unmodeled = 0, false -- #272: TableShape's array count with loop indices
+				local sized = (tv.ntB or 0) > 0 or (tv.ntAux or 0) > 0
+				-- #272: the predicting stores of an empty sized literal, the only kind Luau predicts.
+				local events = sized and #tv.items == 0 and {} or nil
+				local keyStores, keyOrder = events and {}, nil
+				if sized and not shapeLoops then
+					shapeLoops = hasLoop and Printer.shapeLoopsOf(stmts) or EMPTY_LIST
+				end
 				-- TableShape also visits nested functions. A capture by value or
 				-- reference makes this register's local-only count inconclusive.
 				if unsized and not captured then
@@ -1798,7 +2106,11 @@ function Printer:functionBody(p, fctx)
 				local incomplete = unsized and (captured[r] or (p.bufferedStores and p.bufferedStores[r])
 					or n + 400 < #flat or (uncertainStore[r] or 0) > n)
 				-- v16k read2 BT: natural splits need every later store, not a truncated prediction window (R19).
+				local skipUntil = 0 -- #272: the end of a nested local's block that shadows this one
 				for m = n + 1, #flat do
+					if m <= skipUntil then
+						continue
+					end
 					local x = flat[m]
 					local stop = false
 					for _, tg in x.targets or {} do
@@ -1806,10 +2118,25 @@ function Printer:functionBody(p, fctx)
 							stop = true
 						elseif tg.t == "index" and tg.obj.t == "reg" and tg.obj.r == r then
 							local key = tg.key
+							if Printer.compoundStore(x, tg) then
+								continue -- #272: TableShape never predicts a compound assignment
+							end
+							local loops = shapeLoops and shapeLoops[x]
+							if loops or key.t == "k" then
+								shapeArr = Printer.shapeArrayStore(key, loops or EMPTY_LIST, shapeArr, tg, events)
+							end
 							if key.t == "k" and key.kind == "string" and isIdent(key.v) then
+								if keyStores then -- #272: the identifier stores of an empty sized literal
+									keyStores[key.v] = keyStores[key.v] or {}
+									table.insert(keyStores[key.v], { tg = tg, x = x })
+								end
 								if not namedKeys[key.v] then
 									namedKeys[key.v] = true
 									namedHash += 1
+									if keyStores then
+										keyOrder = keyOrder or {}
+										table.insert(keyOrder, key.v)
+									end
 									lastNamedHashPc = x.pc
 								end
 								local ins = p.code[x.pc]
@@ -1828,6 +2155,20 @@ function Printer:functionBody(p, fctx)
 					if stop then
 						-- A register write need not end the printed local's lifetime.
 						incomplete = incomplete or (lastStore[r] or 0) >= m
+						-- #272: TableShape follows the printed local (AstLocal) across reassignment. In the same
+						-- web the write reassigns this local: keep counting its stores for an empty sized literal.
+						-- A sequential web is another local; its stores are not this one's.
+						local lifetime = Printer.reassignKind(p, fctx, flat, scope, n, m, r)
+						if lifetime == "nested" and events then
+							skipUntil = scope[m][2]
+							continue
+						elseif lifetime == "same" and events then
+							continue
+						elseif lifetime == "nested" then
+							break
+						elseif lifetime ~= "next" then
+							unmodeled = unmodeled or (lastStore[r] or 0) >= m
+						end
 						break
 					end
 					local tg = x.t == "assign" and #x.targets == 1 and x.targets[1]
@@ -1846,6 +2187,14 @@ function Printer:functionBody(p, fctx)
 				while ints[na + 1] do
 					na += 1
 				end
+				-- #272: suppress wrong loop predictions only where the empty literal can then stay exact.
+				if events and #events > 0 and not unmodeled and encodedHashSize(namedHash) >= (tv.ntB or 0) then
+					shapeArr = Printer.shapeArrayParens(events, shapeArr, tv.ntAux or 0)
+				end
+				-- #272: likewise bracket identifier stores that over-predict the hash part.
+				if keyOrder and not unmodeled and shapeArr == (tv.ntAux or 0) and encodedHashSize(namedHash) > (tv.ntB or 0) then
+					namedHash = Printer.shapeHashBrackets(self.chunk, keyOrder, keyStores, namedHash, tv.ntB or 0)
+				end
 				if not shapeOnly then
 					tv.predHash, tv.predArr, tv.predExtra = nk, na, extra or maxArray > localArr
 					-- v16k read2 BT: only printed identifier stores fund the natural declaration's hash part.
@@ -1853,6 +2202,8 @@ function Printer:functionBody(p, fctx)
 					tv.lastNamedHashPc = lastNamedHashPc
 				end
 				tv.btPredHash, tv.btPredArr = namedHash, localArr -- v16k read2 R29: classification only.
+				tv.predShapeArr = shapeArr
+				tv.predUnmodeled = unmodeled
 				if unsized then
 					-- One hash node has no collision chain. Even one array slot
 					-- changes the sizearray+1 rehash trigger for a write to t[2].
@@ -4360,6 +4711,7 @@ function Printer:assign(s, fctx, out)
 		if not var and not fctx.dispatch and v.t == "table" and #v.items == 0 and v.seedKey
 			and v.ntB and v.ntB > 0
 			and encodedHashSize(v.predLocalHash or 0) == v.ntB and (v.predLocalArr or 0) == (v.ntAux or 0)
+			and Printer.shapeArrayExact(v) and not v.predUnmodeled
 			and (self:emptyCtorBinding(fctx, r, s.pc) or (not fctx.p.locvars
 				and (self.tableHints or v.seedOp == OP.SETTABLEKS or v.seedOp == OP.SETTABLEN))) then
 			v = table.clone(v)
@@ -4489,7 +4841,8 @@ function Printer:assign(s, fctx, out)
 		end
 		-- v16k read2 BT: only printed identifier fields fund an exact natural module allocation (R19).
 		if v.t == "table" and v.ntB and v.ntB > 0 and (v.ntAux or 0) == 0 and #v.items > 0
-			and not fctx.dispatch and v.predExtra ~= nil and (v.predLocalArr or 0) == 0 then
+			and not fctx.dispatch and v.predExtra ~= nil and (v.predLocalArr or 0) == 0 and Printer.shapeArrayExact(v)
+			and not v.predUnmodeled then
 			local ok, seen, namedPrefix = true, {}, true
 			for _, it in v.items do
 				if it.positional or not (it.k and it.k.t == "k" and it.k.kind == "string" and isIdent(it.k.v))
