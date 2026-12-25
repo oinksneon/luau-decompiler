@@ -6341,6 +6341,284 @@ local function regionFinish(p, j, f, M, T, written, unsure, preAssigned, sharedC
 	return regionCommit(p, j, f, M, T, written, preAssigned, tree)
 end
 
+local function regionOrderChecker()
+	-- v16j: consuming every effect is not enough: an inlined callee can reverse its arguments.
+	-- Keep instruction-order identities outside the AST, and refuse a value whose evaluation reverses
+	-- or duplicates them. Nested pseudo regions were checked before this one (regress CTOR_V12/V13).
+	local effectPc = {}
+	-- v16k fix-f DB: the effect-order check is incremental. orderLo[x] / orderHi[x] = first / last effect pc of x's
+	-- children in evaluation order (orderLo[x] = false: none), computed once per node; x's own pc is read when x is
+	-- visited (a value gets its pc after its children were checked). The post-order pc sequence is strictly
+	-- increasing exactly when each next part starts after the running last pc -- the decision of the former full
+	-- walk, which made a region of N stores into one accumulator O(N^2) (`if c then acc = acc + T.a ... end`). Not
+	-- cached: subtrees with a table constructor or an IIFE (items are added after the node exists; the Lifter's
+	-- `exact` rule). A value that gets its pc although it is cached already (it was checked inside another value: a
+	-- copied initial target) drops every cache.
+	local orderLo, orderHi = {}, {}
+	local regionKnown = {} -- v16k fix-f DB: exact summaries of the region's values (summarize's `known`)
+	local function span(x)
+		if not x then
+			return nil, nil, false
+		end
+		local c = orderLo[x]
+		local lo, hi, mut = nil, nil, false
+		if c then
+			lo, hi = c, orderHi[x]
+		elseif c == nil then
+			local function add(y)
+				if not y then
+					return
+				end
+				local l2, h2, m2 = span(y)
+				if m2 then
+					mut = true
+				end
+				if l2 then
+					if hi and l2 <= hi then
+						error({ regionFail = "effect order" })
+					end
+					lo = lo or l2
+					hi = h2
+				end
+			end
+			local t = x.t
+			if t == "call" or t == "rawcall" then
+				add(x.obj)
+				-- v16k fix-r4a: a builtin call (FASTCALL) loads its function after the arguments (see evalOrder)
+				if not x.fastcall then
+					add(x.fn)
+				end
+				for _, a in x.args do
+					add(a)
+				end
+				if x.fastcall then
+					add(x.fn)
+				end
+			elseif t == "index" then
+				add(x.obj)
+				add(x.key)
+			elseif t == "bin" then
+				add(x.l)
+				add(x.r)
+			elseif t == "un" then
+				add(x.e)
+			elseif t == "ife" then
+				add(x.c)
+				add(x.a)
+				add(x.b)
+			elseif t == "table" then
+				mut = true
+				for _, it in x.items do
+					add(it.k)
+					add(it.v)
+				end
+			elseif t == "method" then
+				add(x.obj)
+			elseif t == "iife" then
+				mut = true
+			end
+			if not mut then
+				orderLo[x], orderHi[x] = lo or false, hi
+			end
+		end
+		local at = effectPc[x]
+		if at then
+			if hi and at <= hi then
+				error({ regionFail = "effect order" })
+			end
+			lo = lo or at
+			hi = at
+		end
+		return lo, hi, mut
+	end
+	local function ordered(e, pc)
+		local cached = orderLo[e] ~= nil
+		local _, _, mut = span(e)
+		local sum = summarize(e, nil, regionKnown)
+		if not mut then
+			regionKnown[e] = sum
+		end
+		if (sum.side or sum.mem) and not effectPc[e] then
+			effectPc[e] = pc
+			if cached then
+				orderLo, orderHi = {}, {}
+			end
+		end
+		return sum
+	end
+	return ordered, regionKnown
+end
+
+local function regionWalk(chunk, p, j, leaders, M, T, written, preAssigned, sharedCell, budget, markFree, handed)
+	local ordered, regionKnown = regionOrderChecker()
+	local function walkFrom(startPc, cur, assigned, tested)
+		budget -= 1
+		if budget < 0 then
+			error({ regionFail = "budget" })
+		end
+		if startPc == M then
+			if not assigned and not preAssigned then
+				error({ regionFail = "unassigned path" })
+			end
+			return hand(handed, cur)
+		end
+		local L = Lifter.new(chunk, p, "region")
+		L.known = regionKnown -- v16k fix-f DB: the region's exact summaries (Lifter:set, Lifter:get)
+		local state = { cur = cur, assigned = assigned, uses = 0, sum = summarize(cur, nil, regionKnown) }
+		state.tested = tested
+		L.regionRead = function(r, conditional)
+			if r == T then
+				-- v16k fix_k (BM): T's current value is kept outside `pending`, so a read that only some paths
+				-- evaluate (an if-expression arm or and / or operand of a nested region, the right operand of
+				-- AND / OR) would move its code behind that test: `if F(a) then elseif F(b) and false then elseif
+				-- x ~= 3 or F("c") then end` printed F(b) in one arm of `if x == 3 then F("c") else F(b)`. Main mode
+				-- writes such a value out first (Lifter:get); a region cannot, so it is refused
+				if conditional and (state.sum.side or state.sum.mem) then
+					error({ regionFail = "conditional target effect" })
+				end
+				state.uses += 1
+				if state.uses > 1 and not isSimple(state.cur) then
+					error({ regionFail = "dup" })
+				end
+				return hand(handed, state.cur)
+			end
+			if written[r] and r > T and startPc ~= j.pc then
+				error({ regionFail = "temp read before write" })
+			end
+			-- v16j dispatch: tag a read made through a MOVE (Lifter:lift1 sets copyRead; regress RD007)
+			return { t = "regref", r = r, copied = L.copyRead }
+		end
+		L.regionSet = function(r, e)
+			local sum = ordered(e, L.curPc)
+			if r == T then
+				-- v16j: T is kept outside pending; its old value needs the same dead-effect guard
+				-- as an overwritten temporary (regress CTOR_V11/V12).
+				if state.uses == 0 and not state.tested and (state.sum.side or state.cur.t == "table") then
+					error({ regionFail = "discarded target effect" })
+				end
+				-- v16k fix_k: a store into a register whose cell a closure shares (sharedCell) is visible to that
+				-- closure (it can run before the next store): a path that writes T again would drop the earlier
+				-- store from the value. Recompiling never re-creates it: `x = a or f()` into an existing local is
+				-- computed in a temporary and moved at the end, constant operands are folded (`x = false or f()`)
+				if state.assigned and sharedCell(T) then
+					error({ regionFail = "captured target store" })
+				end
+				-- A region keeps T outside pending, so repeated updates can grow past
+				-- the main lifter's register budget. Keep the branch as statements instead.
+				if state.assigned and state.uses > 0 and Lifter.overInlineDepth(e) then
+					error({ regionFail = "target depth" })
+				end
+				state.cur = e
+				state.sum = sum
+				state.assigned = true
+				state.uses = 0
+				state.tested = nil
+				return true
+			end
+			if r < T then
+				error({ regionFail = "write below T" })
+			end
+			return false
+		end
+		local q = startPc
+		local term = nil
+		while q < M do
+			local i = p.code[q]
+			if (jumpTarget(i) and i.op ~= OP.LOADB) or i.op == OP.RETURN then
+				term = i
+				break
+			end
+			if i.op == OP.LOADB and i.c ~= 0 then
+				L:lift(i)
+				term = i
+				break
+			end
+			if not L:lift(i) then
+				error({ regionFail = "op" })
+			end
+			q += i.size
+			if leaders[q] then
+				break
+			end
+		end
+		local function noPending()
+			for _, pe in L.pending do
+				if pe.e.t ~= "self" then
+					error({ regionFail = "leftover" })
+				end
+			end
+		end
+		if not term then
+			noPending()
+			return walkFrom(q, state.cur, state.assigned)
+		end
+		local op = term.op
+		if op == OP.JUMP or op == OP.JUMPX or op == OP.LOADB then
+			noPending()
+			return walkFrom(jumpTarget(term), state.cur, state.assigned)
+		end
+		if op == OP.RETURN then
+			error({ regionFail = "return" })
+		end
+		local taken, fall = jumpTarget(term), term.pc + term.size
+		if (op == OP.JUMPIF or op == OP.JUMPIFNOT) and term.a == T and not L.pending[T] then
+			noPending()
+			local v = state.cur
+			local truthyPc, falsyPc = taken, fall
+			if op == OP.JUMPIFNOT then
+				truthyPc, falsyPc = fall, taken
+			end
+			-- #99: the continuing path starts with the tested value v (tested): every return of this block below puts v
+			-- into the tree (as the and / or left operand, the if-expression condition, or the value itself), so a
+			-- write of T on that path does not discard v's effect. A sub-walk's tree can contain v only through an
+			-- embedding counted by hand (regionRead, the value at M, this block's results), so when a walk added
+			-- none, its tree has no v and the dup search is skipped
+			local h0 = handed[v] or 0
+			local tr = walkFrom(truthyPc, v, state.assigned, true)
+			local h1 = handed[v] or 0
+			local fa = walkFrom(falsyPc, MARK, state.assigned)
+			local h2 = handed[v] or 0
+			if fa == MARK then
+				fa = v
+			end
+			if tr == v and not hasMark(fa, markFree, {}) then
+				if fa == v then
+					return hand(handed, v)
+				end
+				if h2 > h1 and containsNode(fa, v) and not isSimple(v) then
+					error({ regionFail = "dup" })
+				end
+				return Bin("or", hand(handed, v), fa)
+			end
+			if fa == v and not hasMark(tr, markFree, {}) then
+				if h1 > h0 and containsNode(tr, v) and not isSimple(v) then
+					error({ regionFail = "dup" })
+				end
+				return Bin("and", hand(handed, v), tr)
+			end
+			if not isSimple(v) then
+				error({ regionFail = "dup" })
+			end
+			-- v16k fix_k: an if-expression evaluates its condition into a temporary, not into a shared T
+			if sharedCell(T) then
+				error({ regionFail = "captured target store" })
+			end
+			hand(handed, v)
+			return IfE(v, replaceNode(tr, MARK, hand(handed, v)), replaceNode(fa, MARK, hand(handed, v)))
+		end
+		local c = L:cond(term)
+		ordered(c, term.pc)
+		noPending()
+		if not isSimple(state.cur) and state.cur ~= MARK then
+			error({ regionFail = "order" })
+		end
+		local a = walkFrom(taken, state.cur, state.assigned)
+		local b = walkFrom(fall, state.cur, state.assigned)
+		return IfE(c, a, b)
+	end
+	return walkFrom(j.pc, { t = "regref", r = T }, false)
+end
+
 --[[v16k integ (kH): local ASSIGNS_LOCAL declared at H4]] -- v16j: (p, r, pc) -> the write assigns a live debug local (defined with the block code)
 function tryValueRegion(chunk, p, j, leaders, badPc, budgetPc, budgetEnd, budget0)
 	local f = j.pc + j.size
@@ -6448,10 +6726,10 @@ function tryValueRegion(chunk, p, j, leaders, badPc, budgetPc, budgetEnd, budget
 	-- v16j: with debug info, a region whose target is a live debug local assigns that local on every path, most
 	-- likely the source's `if c then x = a else x = b end` (the same bytecode as `x = if c then a else b`): keep the
 	-- statements, unless a path keeps / copies the old value (`x = if c then x else y` would print `x = x`), see
-	-- below (style_names SN021, SN028)
+	-- regionFinish (style_names SN021, SN028)
 	local liveTarget = not p.noLiveRegionRefusal and ASSIGNS_LOCAL and ASSIGNS_LOCAL(p, T, j.pc)
 	-- temporaries above T must be dead at M
-	local unsure = {} -- v16k fix_k: temporaries this scan does not see overwritten on every path (see below)
+	local unsure = {} -- v16k fix_k: temporaries this scan does not see overwritten on every path (see regionFinish)
 	for w in written do
 		if w ~= T then
 			local q = M
@@ -6595,278 +6873,7 @@ function tryValueRegion(chunk, p, j, leaders, badPc, budgetPc, budgetEnd, budget
 			return false, nil, M
 		end
 	end
-	local ok, tree = pcall(function()
-		-- v16j: consuming every effect is not enough: an inlined callee can reverse its arguments.
-		-- Keep instruction-order identities outside the AST, and refuse a value whose evaluation reverses
-		-- or duplicates them. Nested pseudo regions were checked before this one (regress CTOR_V12/V13).
-		local effectPc = {}
-		-- v16k fix-f DB: the effect-order check is incremental. orderLo[x] / orderHi[x] = first / last effect pc of x's
-		-- children in evaluation order (orderLo[x] = false: none), computed once per node; x's own pc is read when x is
-		-- visited (a value gets its pc after its children were checked). The post-order pc sequence is strictly
-		-- increasing exactly when each next part starts after the running last pc -- the decision of the former full
-		-- walk, which made a region of N stores into one accumulator O(N^2) (`if c then acc = acc + T.a ... end`). Not
-		-- cached: subtrees with a table constructor or an IIFE (items are added after the node exists; the Lifter's
-		-- `exact` rule). A value that gets its pc although it is cached already (it was checked inside another value: a
-		-- copied initial target) drops every cache.
-		local orderLo, orderHi = {}, {}
-		local regionKnown = {} -- v16k fix-f DB: exact summaries of the region's values (summarize's `known`)
-		local function span(x)
-			if not x then
-				return nil, nil, false
-			end
-			local c = orderLo[x]
-			local lo, hi, mut = nil, nil, false
-			if c then
-				lo, hi = c, orderHi[x]
-			elseif c == nil then
-				local function add(y)
-					if not y then
-						return
-					end
-					local l2, h2, m2 = span(y)
-					if m2 then
-						mut = true
-					end
-					if l2 then
-						if hi and l2 <= hi then
-							error({ regionFail = "effect order" })
-						end
-						lo = lo or l2
-						hi = h2
-					end
-				end
-				local t = x.t
-				if t == "call" or t == "rawcall" then
-					add(x.obj)
-					-- v16k fix-r4a: a builtin call (FASTCALL) loads its function after the arguments (see evalOrder)
-					if not x.fastcall then
-						add(x.fn)
-					end
-					for _, a in x.args do
-						add(a)
-					end
-					if x.fastcall then
-						add(x.fn)
-					end
-				elseif t == "index" then
-					add(x.obj)
-					add(x.key)
-				elseif t == "bin" then
-					add(x.l)
-					add(x.r)
-				elseif t == "un" then
-					add(x.e)
-				elseif t == "ife" then
-					add(x.c)
-					add(x.a)
-					add(x.b)
-				elseif t == "table" then
-					mut = true
-					for _, it in x.items do
-						add(it.k)
-						add(it.v)
-					end
-				elseif t == "method" then
-					add(x.obj)
-				elseif t == "iife" then
-					mut = true
-				end
-				if not mut then
-					orderLo[x], orderHi[x] = lo or false, hi
-				end
-			end
-			local at = effectPc[x]
-			if at then
-				if hi and at <= hi then
-					error({ regionFail = "effect order" })
-				end
-				lo = lo or at
-				hi = at
-			end
-			return lo, hi, mut
-		end
-		local function ordered(e, pc)
-			local cached = orderLo[e] ~= nil
-			local _, _, mut = span(e)
-			local sum = summarize(e, nil, regionKnown)
-			if not mut then
-				regionKnown[e] = sum
-			end
-			if (sum.side or sum.mem) and not effectPc[e] then
-				effectPc[e] = pc
-				if cached then
-					orderLo, orderHi = {}, {}
-				end
-			end
-			return sum
-		end
-		local function walkFrom(startPc, cur, assigned, tested)
-			budget -= 1
-			if budget < 0 then
-				error({ regionFail = "budget" })
-			end
-			if startPc == M then
-				if not assigned and not preAssigned then
-					error({ regionFail = "unassigned path" })
-				end
-				return hand(handed, cur)
-			end
-			local L = Lifter.new(chunk, p, "region")
-			L.known = regionKnown -- v16k fix-f DB: the region's exact summaries (Lifter:set, Lifter:get)
-			local state = { cur = cur, assigned = assigned, uses = 0, sum = summarize(cur, nil, regionKnown) }
-			state.tested = tested
-			L.regionRead = function(r, conditional)
-				if r == T then
-					-- v16k fix_k (BM): T's current value is kept outside `pending`, so a read that only some paths
-					-- evaluate (an if-expression arm or and / or operand of a nested region, the right operand of
-					-- AND / OR) would move its code behind that test: `if F(a) then elseif F(b) and false then elseif
-					-- x ~= 3 or F("c") then end` printed F(b) in one arm of `if x == 3 then F("c") else F(b)`. Main mode
-					-- writes such a value out first (Lifter:get); a region cannot, so it is refused
-					if conditional and (state.sum.side or state.sum.mem) then
-						error({ regionFail = "conditional target effect" })
-					end
-					state.uses += 1
-					if state.uses > 1 and not isSimple(state.cur) then
-						error({ regionFail = "dup" })
-					end
-					return hand(handed, state.cur)
-				end
-				if written[r] and r > T and startPc ~= j.pc then
-					error({ regionFail = "temp read before write" })
-				end
-				-- v16j dispatch: tag a read made through a MOVE (Lifter:lift1 sets copyRead; regress RD007)
-				return { t = "regref", r = r, copied = L.copyRead }
-			end
-			L.regionSet = function(r, e)
-				local sum = ordered(e, L.curPc)
-				if r == T then
-					-- v16j: T is kept outside pending; its old value needs the same dead-effect guard
-					-- as an overwritten temporary (regress CTOR_V11/V12).
-					if state.uses == 0 and not state.tested and (state.sum.side or state.cur.t == "table") then
-						error({ regionFail = "discarded target effect" })
-					end
-					-- v16k fix_k: a store into a register whose cell a closure shares (sharedCell) is visible to that
-					-- closure (it can run before the next store): a path that writes T again would drop the earlier
-					-- store from the value. Recompiling never re-creates it: `x = a or f()` into an existing local is
-					-- computed in a temporary and moved at the end, constant operands are folded (`x = false or f()`)
-					if state.assigned and sharedCell(T) then
-						error({ regionFail = "captured target store" })
-					end
-					-- A region keeps T outside pending, so repeated updates can grow past
-					-- the main lifter's register budget. Keep the branch as statements instead.
-					if state.assigned and state.uses > 0 and Lifter.overInlineDepth(e) then
-						error({ regionFail = "target depth" })
-					end
-					state.cur = e
-					state.sum = sum
-					state.assigned = true
-					state.uses = 0
-					state.tested = nil
-					return true
-				end
-				if r < T then
-					error({ regionFail = "write below T" })
-				end
-				return false
-			end
-			local q = startPc
-			local term = nil
-			while q < M do
-				local i = p.code[q]
-				if (jumpTarget(i) and i.op ~= OP.LOADB) or i.op == OP.RETURN then
-					term = i
-					break
-				end
-				if i.op == OP.LOADB and i.c ~= 0 then
-					L:lift(i)
-					term = i
-					break
-				end
-				if not L:lift(i) then
-					error({ regionFail = "op" })
-				end
-				q += i.size
-				if leaders[q] then
-					break
-				end
-			end
-			local function noPending()
-				for _, pe in L.pending do
-					if pe.e.t ~= "self" then
-						error({ regionFail = "leftover" })
-					end
-				end
-			end
-			if not term then
-				noPending()
-				return walkFrom(q, state.cur, state.assigned)
-			end
-			local op = term.op
-			if op == OP.JUMP or op == OP.JUMPX or op == OP.LOADB then
-				noPending()
-				return walkFrom(jumpTarget(term), state.cur, state.assigned)
-			end
-			if op == OP.RETURN then
-				error({ regionFail = "return" })
-			end
-			local taken, fall = jumpTarget(term), term.pc + term.size
-			if (op == OP.JUMPIF or op == OP.JUMPIFNOT) and term.a == T and not L.pending[T] then
-				noPending()
-				local v = state.cur
-				local truthyPc, falsyPc = taken, fall
-				if op == OP.JUMPIFNOT then
-					truthyPc, falsyPc = fall, taken
-				end
-				-- #99: the continuing path starts with the tested value v (tested): every return of this block below puts v
-				-- into the tree (as the and / or left operand, the if-expression condition, or the value itself), so a
-				-- write of T on that path does not discard v's effect. A sub-walk's tree can contain v only through an
-				-- embedding counted by hand (regionRead, the value at M, this block's results), so when a walk added
-				-- none, its tree has no v and the dup search is skipped
-				local h0 = handed[v] or 0
-				local tr = walkFrom(truthyPc, v, state.assigned, true)
-				local h1 = handed[v] or 0
-				local fa = walkFrom(falsyPc, MARK, state.assigned)
-				local h2 = handed[v] or 0
-				if fa == MARK then
-					fa = v
-				end
-				if tr == v and not hasMark(fa, markFree, {}) then
-					if fa == v then
-						return hand(handed, v)
-					end
-					if h2 > h1 and containsNode(fa, v) and not isSimple(v) then
-						error({ regionFail = "dup" })
-					end
-					return Bin("or", hand(handed, v), fa)
-				end
-				if fa == v and not hasMark(tr, markFree, {}) then
-					if h1 > h0 and containsNode(tr, v) and not isSimple(v) then
-						error({ regionFail = "dup" })
-					end
-					return Bin("and", hand(handed, v), tr)
-				end
-				if not isSimple(v) then
-					error({ regionFail = "dup" })
-				end
-				-- v16k fix_k: an if-expression evaluates its condition into a temporary, not into a shared T
-				if sharedCell(T) then
-					error({ regionFail = "captured target store" })
-				end
-				hand(handed, v)
-				return IfE(v, replaceNode(tr, MARK, hand(handed, v)), replaceNode(fa, MARK, hand(handed, v)))
-			end
-			local c = L:cond(term)
-			ordered(c, term.pc)
-			noPending()
-			if not isSimple(state.cur) and state.cur ~= MARK then
-				error({ regionFail = "order" })
-			end
-			local a = walkFrom(taken, state.cur, state.assigned)
-			local b = walkFrom(fall, state.cur, state.assigned)
-			return IfE(c, a, b)
-		end
-		return walkFrom(j.pc, { t = "regref", r = T }, false)
-	end)
+	local ok, tree = pcall(regionWalk, chunk, p, j, leaders, M, T, written, preAssigned, sharedCell, budget, markFree, handed)
 	if not ok then
 		if type(tree) == "table" and tree.regionFail then
 			return false
