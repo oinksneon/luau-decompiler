@@ -473,7 +473,7 @@ RETRY_OUTER = [
     ("\t\tif not skip[site.caller][site.pc] then\n\t\t\tskip[site.caller][site.pc] = true\n\t\t\tself.retryOuter = true\n",
      "site"),
     ("\t\tself.chunk.outerSkip.needRt = true\n\t\tself.retryOuter = true\n", "rt"),
-    ("\t\tself.retryOuter = true -- this output is discarded; the retry leaves this call site's body inlined\n",
+    ("self.retryOuter = true -- this output is discarded; the retry leaves this call site's body inlined\n",
      "outer"),
 ]
 BQ_CAUSES = {"bq coverage", "bq printer"}

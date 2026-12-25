@@ -14444,6 +14444,329 @@ function Printer.formatNumberOperand(s, ctxPrec)
 	return s
 end
 
+function Printer:outerLocalText(e, fctx)
+	-- v16j: resolve the definition visible at this nested function's creation, not lookup(register).
+	-- Dispatch variables are long-lived; structured variables must still be in scope (regress RDI05-RDI11).
+	local c = fctx.parent
+	while c and c.p.id ~= e.owner do
+		c = c.parent
+	end
+	local v = c and c.closureVars[e.defpc]
+	-- v16k read1: the printed name must also reach v from here: no function between this one and the owner may
+	-- declare it (a `:` method's receiver is declared as `self` without FuncCtx:uniqueName; review R1). Else the
+	-- call stays inlined, like a definition out of scope
+	local hidden = false
+	if v then
+		local x = fctx
+		while x and x ~= c do
+			if (x.counts[v.name] or 0) > 0 then
+				hidden = true
+				break
+			end
+			x = x.parent
+		end
+	end
+	-- v16k read1 (DK2): nor may the owner itself have declared the name again after v (Printer:assign keeps a named
+	-- function's debug name for a new local of the same register: FuncCtx:canShadow with reg)
+	local at = v and not hidden and table.find(c.scopes, v.scope)
+	if at and (c.counts[v.name] or 0) > 1 then
+		local after = false
+		for n = at, #c.scopes do
+			for _, w in c.scopes[n].list or EMPTY_LIST do
+				if w == v then
+					after = true
+				elseif w.name == v.name and (after or n > at) then
+					hidden = true
+				end
+			end
+		end
+	end
+	if at and not hidden then
+		v.lastUse = c.seq
+		fctx:noteRef(v.name) -- v16k fix_scopes D1
+		return v.name
+	end
+	local skip = self.chunk.outerSkip
+	skip[e.caller] = skip[e.caller] or {}
+	skip[e.caller][e.callpc] = true
+	self.retryOuter = true -- this output is discarded; the retry leaves this call site's body inlined
+	return "__outer" .. e.r
+end
+
+function Printer:constructorItems(e)
+	-- v16k read2: live placeholders reserve the unfilled DUPTABLE keys without evaluating
+	-- later values early. Preserve its hash layout across unavoidable splits (N/RD5).
+	local items = e.items
+	if e.templateKeys then
+		-- v16k read2: reserve every missing occurrence in template order, including duplicates (R1).
+		local filled = {}
+		for _, it in items do
+			if it.k and it.k.t == "k" then
+				filled[it.k.v] = (filled[it.k.v] or 0) + 1
+			end
+		end
+		for _, key in e.templateKeys do
+			if (filled[key.v] or 0) > 0 then
+				filled[key.v] -= 1
+			else
+				if items == e.items then
+					items = table.clone(items)
+				end
+				-- v16k read2: VM templates keep unfilled keys non-nil; nil lets GC retire the key (R4).
+				table.insert(items, { k = key, v = K(false, "boolean") })
+			end
+		end
+	end
+	-- v16k read2 BT: explicit list entries retain sequential numeric allocation at O0 too.
+	-- Convert only the complete known array prefix, preserving each value's evaluation position.
+	-- v16k read2 R29: numeric input-pinning forms stand down together for a target-following chunk.
+	if e.ntAux and e.ntAux > 0 and not self.chunk.btTargetOnly then
+		local nextIndex, complete = 1, true
+		for _, it in items do
+			if it.positional then
+				complete = false
+				break
+			elseif it.k and it.k.t == "k" and it.k.kind == "number" then
+				if it.k.v ~= nextIndex then
+					complete = false
+					break
+				end
+				nextIndex += 1
+			end
+		end
+		if complete and nextIndex - 1 == e.ntAux then
+			self.chunk.btPinned, self.chunk.buAnchored = true, true
+			items = table.clone(items)
+			for n, it in items do
+				if it.k and it.k.t == "k" and it.k.kind == "number" then
+					items[n] = { v = it.v, positional = true, fixedResult = true }
+				end
+			end
+		end
+	end
+	return items
+end
+
+function Printer:constructorLayout(e, fctx, items)
+	-- v11: a NEWTABLE whose positional entries were split off (cut by a basic block, dispatch fallback, ...)
+	-- keeps its original array-part size via trailing nil entries; the split-off stores write absolute
+	-- indices afterwards, so contents are unchanged but #t with holes matches (regress R010 forced)
+	local pad = 0
+	-- v12: integer constant keys interact with the compiler's array prediction (O-level dependent) and a padded
+	-- positional nil could overwrite them: no padding then (regress R016), unless every key lies outside the
+	-- padded slots (#272, Printer.arrayPadHitsKey)
+	local intKeys, dynKeys, seedAt, recordAt, recordsOnly = false, false, nil, nil, #items > 0
+	local indexCount, predictsArray, indexedStore = 0, #items > 0, false
+	for n, it in items do
+		if not it.positional and not seedAt and Printer.scalarCtorKey(it.k) then
+			seedAt = n
+		end
+		if it.positional or it.k.t ~= "k" or it.k.kind ~= "string" then
+			recordsOnly = false
+		elseif not recordAt then
+			recordAt = n
+		end
+		if not it.positional and it.k and it.k.t == "k" and it.k.kind == "number" then
+			intKeys = true
+		elseif not it.positional and it.k and it.k.t ~= "k" then
+			dynKeys = true
+		end
+		-- v16k read2 BT: indexSize needs only records and the exact numeric sequence 1..n (R22).
+		if not it.positional and it.k.t == "k" and it.k.kind == "number" and it.k.v == indexCount + 1 then
+			indexCount += 1
+			indexedStore = indexedStore or it.storeOp == OP.SETTABLEN
+		elseif it.positional or not (it.k.t == "k" and it.k.kind == "string" and isIdent(it.k.v)) then
+			predictsArray = false
+		end
+	end
+	-- v16k read2: NEWTABLE inserts keys sequentially, unlike a prepopulated DUPTABLE (Y).
+	-- v16k read2 BT: later unrepresented stores make this a split prefix, even at O0 (R24).
+	local laterStore = false
+	local origin = e.ntProto and self.chunk.protos[e.ntProto]
+	local allocation = origin and e.ntPc and origin.code[e.ntPc]
+	if predictsArray and indexCount > 0 and allocation then
+		local represented = {}
+		for _, it in e.items do
+			if it.storePc then
+				represented[it.storePc] = true
+			end
+		end
+		-- v16k read2 BT: marked constructor stores omit the table from defUses; inspect the original stores (R24).
+		local pc = e.ntPc + (allocation.size or 1)
+		local ins = origin.code[pc]
+		while ins do
+			if ((ins.op == OP.SETTABLE or ins.op == OP.SETTABLEKS or ins.op == OP.SETTABLEN) and ins.b == e.ntReg)
+				or (ins.op == OP.SETLIST and ins.a == e.ntReg) then
+				if not represented[pc] then
+					laterStore = true
+					break
+				end
+			elseif table.find(ins.writes or EMPTY_LIST, e.ntReg) then
+				break
+			end
+			pc += ins.size or 1
+			ins = origin.code[pc]
+		end
+	end
+	-- v16k read2 BT: only complete O0 literals keep the compiler's natural indexSize quirk (R22/R24).
+	-- v16k read2 R29: BU's input-selected retry must keep its pin even if an overwrite now folds into the prefix.
+	local keepNewTable = e.ntB and e.ntB > 0 and e.ntAux == 0
+		and (recordsOnly or (not self.chunk.btTargetOnly and predictsArray
+			and indexCount > 0 and (indexedStore or laterStore or self.chunk.buOff)))
+	local arrayField = intKeys and e.ntAux == 1 and e.ntB > 0 and Printer.singleArrayField(e)
+	local seedKey = seedAt and items[seedAt].k or e.seedKey
+	-- v16k read2: without a real prefix store or a proven unobserved first-store seed,
+	-- retain the predecessor's empty-literal layout. Reads, captures, branches and
+	-- calls (including dynamic/reassigned callees) cannot use the no-padding path (R12-R15).
+	local legacyPad = #e.items == 0 and not seedKey
+	-- #254 (2107969): a positional-only split prefix without a seed key must still reserve the input's hash size;
+	-- with B 0 a later named store rehashed the array part away, and SETLIST growth then kept that order. Leading
+	-- `[1] = nil` fields count toward NEWTABLE's hash size but write array slot 1 (aux >= 1), so unlike `_ = nil`
+	-- they occupy no hash node; the positional items then overwrite slot 1.
+	local positionalPad = not seedKey and #items > 0
+	for _, it in items do
+		if not it.positional or it.v.multret then
+			positionalPad = false
+			break
+		end
+	end
+	-- v16k read2: Luau predicts later stores only for an empty printed initializer (AU).
+	-- Keep the metadata for assign's empty-literal replay, but not a nonempty literal.
+	-- v16k read2 BT: only a proven empty local declaration may credit prediction for a seed (R19).
+	-- Keep the observable/unproved legacy path unchanged; reassignment repair is separate CC work.
+	-- #272: an empty literal keeps its credit only when it reproduces the input sizes exactly
+	-- (exactEmptyPrediction for the legacy literal; the btTargetOnly retry applies the same parity).
+	local predHash, predArr = 0, 0
+	if legacyPad then
+		predHash, predArr = Printer.exactEmptyPrediction(e)
+	elseif e.localPrediction then
+		predHash, predArr = e.predLocalHash or 0, e.predLocalArr or 0
+	end
+	-- v16k read2 R29: a target-selected actual local can use prediction instead of a new explicit seed reservation.
+	if self.chunk.btTargetOnly and e.btNaturalInit and not legacyPad then
+		predHash, predArr = e.btPredHash or 0, e.btPredArr or 0
+		-- #272: a seeded empty local keeps that credit only when its stores are modeled and Luau's
+		-- prediction then reproduces both input sizes (an unrolled loop may still differ).
+		if not (Printer.shapeArrayExact(e) and (e.predShapeArr or 0) == (e.ntAux or 0)
+			and encodedHashSize(predHash) == (e.ntB or 0) and not e.predUnmodeled) then
+			predHash, predArr = 0, 0
+		end
+	end
+	-- #254: a dynamic key may land in the padded slots too.
+	if e.ntAux and e.ntAux > 0 and not ((intKeys or dynKeys) and Printer.arrayPadHitsKey(items, e.ntAux)) then
+		local np, multret = 0, false
+		for _, it in items do
+			if it.positional then
+				np += 1
+				if it.v.multret then
+					multret = true
+				end
+			end
+		end
+		if not multret and np + predArr < e.ntAux then
+			pad = e.ntAux - np
+		end
+	end
+	-- v16k read2: array padding makes the emitted literal nonempty too; Luau then predicts neither part (AU, #272).
+	if pad > 0 then
+		predHash, predArr = 0, 0
+	end
+	local hpad = 0
+	-- v16k read2: intKeys restricts positional nils, not hash padding with a repeated key (R8).
+	if e.ntB and e.ntB > 0 and (seedKey or legacyPad or positionalPad) then
+		local nh = 0
+		for _, it in items do
+			if not it.positional then
+				nh += 1
+			end
+		end
+		-- the printed code's own later `t.k = v` stores re-create the original size (v16)
+		if encodedHashSize(nh + predHash) < e.ntB then
+			local target = e.ntB == 1 and 1 or (2 ^ (e.ntB - 2) + 1)
+			hpad = math.max(0, target - nh)
+		end
+	end
+	-- v12o: padding is normally needed only for items split off into later stores, at most one per
+	-- instruction; a larger request comes from corrupt NEWTABLE operands and must not blow up memory
+	-- (robust regression RB001: aux = 2^30 -> a billion nils)
+	do
+		-- #272: an empty literal (seeded or not) drops both paddings when either exceeds the cap; one
+		-- side alone would only turn off the prediction that sizes the other.
+		local limit = (fctx.p and fctx.p.sizecode) or 0
+		if #e.items == 0 and (pad > limit or hpad > limit) then
+			pad, hpad = 0, 0 -- #272: one-sided padding of an empty literal (seeded or not) only turns off its prediction
+		end
+		if pad > limit then
+			pad = 0
+		end
+		if hpad > limit then
+			hpad = 0
+		end
+	end
+	-- v16k fix_62127 (BU2): padding reproduces the input's sizes at every O level (input-anchored)
+	if (pad > 0 or hpad > 0) and self.chunk then
+		self.chunk.buAnchored = true
+	end
+	-- v16k read2 BT: an existing bracketed reservation already disables indexSize.
+	if hpad > 0 and not recordsOnly then
+		keepNewTable = false
+	end
+	-- v16k read2 R29: a numeric guard is another input anchor; an empty declared table follows target sizing.
+	if keepNewTable and not recordsOnly and recordAt then
+		self.chunk.btPinned, self.chunk.buAnchored = true, true
+	end
+	-- v16k read2 R29: the empty seeded prefix's array/hash reservation is an input pin too.
+	if #e.items == 0 and not legacyPad and (pad > 0 or hpad > 0) then
+		self.chunk.btPinned, self.chunk.buAnchored = true, true
+	end
+	-- v16k read2 R29: observed legacy nil padding can rehash to a target trace; it is not a reliable input layout.
+	if legacyPad and (pad > 0 or hpad > 0) then
+		self.chunk.btTargetFollowing = true
+	end
+	if #items == 0 and pad == 0 and hpad == 0 then
+		if e.btNaturalInit then
+			self.chunk.btTargetFollowing = true
+		end
+		return nil
+	end
+	-- DK: a bracketed field forces sequential NEWTABLE insertion, but also removes a
+	-- function's debug name. Padding or more than 32 fields already rule out DUPTABLE.
+	local bracket
+	if keepNewTable and recordAt and hpad == 0 and (not recordsOnly or #items <= 32) then
+		for n, it in items do
+			-- Numeric fields are already bracketed and cannot disable indexSize.
+			if it.k.kind == "string" and (it.v.t ~= "closure" or self.chunk.protos[it.v.proto].debugname ~= it.k.v) then
+				bracket = n
+				break
+			end
+		end
+		if not bracket then
+			-- Every field needs its name. Retry with the first closure bound to a local.
+			local pc = items[recordAt].v.ctorStore
+			if pc then
+				local skip = self.chunk.ctorSkip
+				skip[fctx.p.id] = skip[fctx.p.id] or {}
+				if not skip[fctx.p.id][pc] then
+					skip[fctx.p.id][pc] = true
+					self.retryCtor = true
+				end
+			end
+		end
+	end
+	if intKeys and pad == 0 and not arrayField then
+		local keyed, keyedHpad = self:keyedPositionals(e, items, predArr, predHash, hpad, fctx)
+		if keyed then
+			items, hpad = keyed, keyedHpad
+		end
+	end
+	local out = table.create(positionalPad and hpad or 0, "[1] = nil")
+	-- #254: a dynamic key also suppresses trailing nils; leading and split nils are written before it.
+	local keyedPad = (intKeys or dynKeys) and pad == 0 and not arrayField
+	Printer.appendNils(out, self:leadingArrayPad(e, items, hpad, fctx, keyedPad))
+	local splitPad, splitPadAt = self:splitArrayPad(e, items, predArr, hpad, fctx, keyedPad)
+	return items, out, splitPad, splitPadAt, hpad, seedKey, seedAt, arrayField, bracket, pad, legacyPad, positionalPad
+end
+
 function Printer:expr(e, fctx, ctxPrec, foldChain)
 	ctxPrec = ctxPrec or 0
 	local t = e.t
@@ -14525,52 +14848,7 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 		fctx:noteRef(name) -- v16k fix_scopes D1
 		return name
 	elseif t == "outerlocal" then
-		-- v16j: resolve the definition visible at this nested function's creation, not lookup(register).
-		-- Dispatch variables are long-lived; structured variables must still be in scope (regress RDI05-RDI11).
-		local c = fctx.parent
-		while c and c.p.id ~= e.owner do
-			c = c.parent
-		end
-		local v = c and c.closureVars[e.defpc]
-		-- v16k read1: the printed name must also reach v from here: no function between this one and the owner may
-		-- declare it (a `:` method's receiver is declared as `self` without FuncCtx:uniqueName; review R1). Else the
-		-- call stays inlined, like a definition out of scope
-		local hidden = false
-		if v then
-			local x = fctx
-			while x and x ~= c do
-				if (x.counts[v.name] or 0) > 0 then
-					hidden = true
-					break
-				end
-				x = x.parent
-			end
-		end
-		-- v16k read1 (DK2): nor may the owner itself have declared the name again after v (Printer:assign keeps a named
-		-- function's debug name for a new local of the same register: FuncCtx:canShadow with reg)
-		local at = v and not hidden and table.find(c.scopes, v.scope)
-		if at and (c.counts[v.name] or 0) > 1 then
-			local after = false
-			for n = at, #c.scopes do
-				for _, w in c.scopes[n].list or EMPTY_LIST do
-					if w == v then
-						after = true
-					elseif w.name == v.name and (after or n > at) then
-						hidden = true
-					end
-				end
-			end
-		end
-		if at and not hidden then
-			v.lastUse = c.seq
-			fctx:noteRef(v.name) -- v16k fix_scopes D1
-			return v.name
-		end
-		local skip = self.chunk.outerSkip
-		skip[e.caller] = skip[e.caller] or {}
-		skip[e.caller][e.callpc] = true
-		self.retryOuter = true -- this output is discarded; the retry leaves this call site's body inlined
-		return "__outer" .. e.r
+		return self:outerLocalText(e, fctx)
 	elseif t == "index" then
 		local key = e.key
 		if key.t == "k" and key.kind == "string" then
@@ -14780,272 +15058,11 @@ function Printer:expr(e, fctx, ctxPrec, foldChain)
 			copy.noSpec = true
 			return self:expr(copy, fctx, ctxPrec)
 		end
-		-- v16k read2: live placeholders reserve the unfilled DUPTABLE keys without evaluating
-		-- later values early. Preserve its hash layout across unavoidable splits (N/RD5).
-		local items = e.items
-		if e.templateKeys then
-			-- v16k read2: reserve every missing occurrence in template order, including duplicates (R1).
-			local filled = {}
-			for _, it in items do
-				if it.k and it.k.t == "k" then
-					filled[it.k.v] = (filled[it.k.v] or 0) + 1
-				end
-			end
-			for _, key in e.templateKeys do
-				if (filled[key.v] or 0) > 0 then
-					filled[key.v] -= 1
-				else
-					if items == e.items then
-						items = table.clone(items)
-					end
-					-- v16k read2: VM templates keep unfilled keys non-nil; nil lets GC retire the key (R4).
-					table.insert(items, { k = key, v = K(false, "boolean") })
-				end
-			end
-		end
-		-- v16k read2 BT: explicit list entries retain sequential numeric allocation at O0 too.
-		-- Convert only the complete known array prefix, preserving each value's evaluation position.
-		-- v16k read2 R29: numeric input-pinning forms stand down together for a target-following chunk.
-		if e.ntAux and e.ntAux > 0 and not self.chunk.btTargetOnly then
-			local nextIndex, complete = 1, true
-			for _, it in items do
-				if it.positional then
-					complete = false
-					break
-				elseif it.k and it.k.t == "k" and it.k.kind == "number" then
-					if it.k.v ~= nextIndex then
-						complete = false
-						break
-					end
-					nextIndex += 1
-				end
-			end
-			if complete and nextIndex - 1 == e.ntAux then
-				self.chunk.btPinned, self.chunk.buAnchored = true, true
-				items = table.clone(items)
-				for n, it in items do
-					if it.k and it.k.t == "k" and it.k.kind == "number" then
-						items[n] = { v = it.v, positional = true, fixedResult = true }
-					end
-				end
-			end
-		end
-		-- v11: a NEWTABLE whose positional entries were split off (cut by a basic block, dispatch fallback, ...)
-		-- keeps its original array-part size via trailing nil entries; the split-off stores write absolute
-		-- indices afterwards, so contents are unchanged but #t with holes matches (regress R010 forced)
-		local pad = 0
-		-- v12: integer constant keys interact with the compiler's array prediction (O-level dependent) and a padded
-		-- positional nil could overwrite them: no padding then (regress R016), unless every key lies outside the
-		-- padded slots (#272, Printer.arrayPadHitsKey)
-		local intKeys, dynKeys, seedAt, recordAt, recordsOnly = false, false, nil, nil, #items > 0
-		local indexCount, predictsArray, indexedStore = 0, #items > 0, false
-		for n, it in items do
-			if not it.positional and not seedAt and Printer.scalarCtorKey(it.k) then
-				seedAt = n
-			end
-			if it.positional or it.k.t ~= "k" or it.k.kind ~= "string" then
-				recordsOnly = false
-			elseif not recordAt then
-				recordAt = n
-			end
-			if not it.positional and it.k and it.k.t == "k" and it.k.kind == "number" then
-				intKeys = true
-			elseif not it.positional and it.k and it.k.t ~= "k" then
-				dynKeys = true
-			end
-			-- v16k read2 BT: indexSize needs only records and the exact numeric sequence 1..n (R22).
-			if not it.positional and it.k.t == "k" and it.k.kind == "number" and it.k.v == indexCount + 1 then
-				indexCount += 1
-				indexedStore = indexedStore or it.storeOp == OP.SETTABLEN
-			elseif it.positional or not (it.k.t == "k" and it.k.kind == "string" and isIdent(it.k.v)) then
-				predictsArray = false
-			end
-		end
-		-- v16k read2: NEWTABLE inserts keys sequentially, unlike a prepopulated DUPTABLE (Y).
-		-- v16k read2 BT: later unrepresented stores make this a split prefix, even at O0 (R24).
-		local laterStore = false
-		local origin = e.ntProto and self.chunk.protos[e.ntProto]
-		local allocation = origin and e.ntPc and origin.code[e.ntPc]
-		if predictsArray and indexCount > 0 and allocation then
-			local represented = {}
-			for _, it in e.items do
-				if it.storePc then
-					represented[it.storePc] = true
-				end
-			end
-			-- v16k read2 BT: marked constructor stores omit the table from defUses; inspect the original stores (R24).
-			local pc = e.ntPc + (allocation.size or 1)
-			local ins = origin.code[pc]
-			while ins do
-				if ((ins.op == OP.SETTABLE or ins.op == OP.SETTABLEKS or ins.op == OP.SETTABLEN) and ins.b == e.ntReg)
-					or (ins.op == OP.SETLIST and ins.a == e.ntReg) then
-					if not represented[pc] then
-						laterStore = true
-						break
-					end
-				elseif table.find(ins.writes or EMPTY_LIST, e.ntReg) then
-					break
-				end
-				pc += ins.size or 1
-				ins = origin.code[pc]
-			end
-		end
-		-- v16k read2 BT: only complete O0 literals keep the compiler's natural indexSize quirk (R22/R24).
-		-- v16k read2 R29: BU's input-selected retry must keep its pin even if an overwrite now folds into the prefix.
-		local keepNewTable = e.ntB and e.ntB > 0 and e.ntAux == 0
-			and (recordsOnly or (not self.chunk.btTargetOnly and predictsArray
-				and indexCount > 0 and (indexedStore or laterStore or self.chunk.buOff)))
-		local arrayField = intKeys and e.ntAux == 1 and e.ntB > 0 and Printer.singleArrayField(e)
-		local seedKey = seedAt and items[seedAt].k or e.seedKey
-		-- v16k read2: without a real prefix store or a proven unobserved first-store seed,
-		-- retain the predecessor's empty-literal layout. Reads, captures, branches and
-		-- calls (including dynamic/reassigned callees) cannot use the no-padding path (R12-R15).
-		local legacyPad = #e.items == 0 and not seedKey
-		-- #254 (2107969): a positional-only split prefix without a seed key must still reserve the input's hash size;
-		-- with B 0 a later named store rehashed the array part away, and SETLIST growth then kept that order. Leading
-		-- `[1] = nil` fields count toward NEWTABLE's hash size but write array slot 1 (aux >= 1), so unlike `_ = nil`
-		-- they occupy no hash node; the positional items then overwrite slot 1.
-		local positionalPad = not seedKey and #items > 0
-		for _, it in items do
-			if not it.positional or it.v.multret then
-				positionalPad = false
-				break
-			end
-		end
-		-- v16k read2: Luau predicts later stores only for an empty printed initializer (AU).
-		-- Keep the metadata for assign's empty-literal replay, but not a nonempty literal.
-		-- v16k read2 BT: only a proven empty local declaration may credit prediction for a seed (R19).
-		-- Keep the observable/unproved legacy path unchanged; reassignment repair is separate CC work.
-		-- #272: an empty literal keeps its credit only when it reproduces the input sizes exactly
-		-- (exactEmptyPrediction for the legacy literal; the btTargetOnly retry applies the same parity).
-		local predHash, predArr = 0, 0
-		if legacyPad then
-			predHash, predArr = Printer.exactEmptyPrediction(e)
-		elseif e.localPrediction then
-			predHash, predArr = e.predLocalHash or 0, e.predLocalArr or 0
-		end
-		-- v16k read2 R29: a target-selected actual local can use prediction instead of a new explicit seed reservation.
-		if self.chunk.btTargetOnly and e.btNaturalInit and not legacyPad then
-			predHash, predArr = e.btPredHash or 0, e.btPredArr or 0
-			-- #272: a seeded empty local keeps that credit only when its stores are modeled and Luau's
-			-- prediction then reproduces both input sizes (an unrolled loop may still differ).
-			if not (Printer.shapeArrayExact(e) and (e.predShapeArr or 0) == (e.ntAux or 0)
-				and encodedHashSize(predHash) == (e.ntB or 0) and not e.predUnmodeled) then
-				predHash, predArr = 0, 0
-			end
-		end
-		-- #254: a dynamic key may land in the padded slots too.
-		if e.ntAux and e.ntAux > 0 and not ((intKeys or dynKeys) and Printer.arrayPadHitsKey(items, e.ntAux)) then
-			local np, multret = 0, false
-			for _, it in items do
-				if it.positional then
-					np += 1
-					if it.v.multret then
-						multret = true
-					end
-				end
-			end
-			if not multret and np + predArr < e.ntAux then
-				pad = e.ntAux - np
-			end
-		end
-		-- v16k read2: array padding makes the emitted literal nonempty too; Luau then predicts neither part (AU, #272).
-		if pad > 0 then
-			predHash, predArr = 0, 0
-		end
-		local hpad = 0
-		-- v16k read2: intKeys restricts positional nils, not hash padding with a repeated key (R8).
-		if e.ntB and e.ntB > 0 and (seedKey or legacyPad or positionalPad) then
-			local nh = 0
-			for _, it in items do
-				if not it.positional then
-					nh += 1
-				end
-			end
-			-- the printed code's own later `t.k = v` stores re-create the original size (v16)
-			if encodedHashSize(nh + predHash) < e.ntB then
-				local target = e.ntB == 1 and 1 or (2 ^ (e.ntB - 2) + 1)
-				hpad = math.max(0, target - nh)
-			end
-		end
-		-- v12o: padding is normally needed only for items split off into later stores, at most one per
-		-- instruction; a larger request comes from corrupt NEWTABLE operands and must not blow up memory
-		-- (robust regression RB001: aux = 2^30 -> a billion nils)
-		do
-			-- #272: an empty literal (seeded or not) drops both paddings when either exceeds the cap; one
-			-- side alone would only turn off the prediction that sizes the other.
-			local limit = (fctx.p and fctx.p.sizecode) or 0
-			if #e.items == 0 and (pad > limit or hpad > limit) then
-				pad, hpad = 0, 0 -- #272: one-sided padding of an empty literal (seeded or not) only turns off its prediction
-			end
-			if pad > limit then
-				pad = 0
-			end
-			if hpad > limit then
-				hpad = 0
-			end
-		end
-		-- v16k fix_62127 (BU2): padding reproduces the input's sizes at every O level (input-anchored)
-		if (pad > 0 or hpad > 0) and self.chunk then
-			self.chunk.buAnchored = true
-		end
-		-- v16k read2 BT: an existing bracketed reservation already disables indexSize.
-		if hpad > 0 and not recordsOnly then
-			keepNewTable = false
-		end
-		-- v16k read2 R29: a numeric guard is another input anchor; an empty declared table follows target sizing.
-		if keepNewTable and not recordsOnly and recordAt then
-			self.chunk.btPinned, self.chunk.buAnchored = true, true
-		end
-		-- v16k read2 R29: the empty seeded prefix's array/hash reservation is an input pin too.
-		if #e.items == 0 and not legacyPad and (pad > 0 or hpad > 0) then
-			self.chunk.btPinned, self.chunk.buAnchored = true, true
-		end
-		-- v16k read2 R29: observed legacy nil padding can rehash to a target trace; it is not a reliable input layout.
-		if legacyPad and (pad > 0 or hpad > 0) then
-			self.chunk.btTargetFollowing = true
-		end
-		if #items == 0 and pad == 0 and hpad == 0 then
-			if e.btNaturalInit then
-				self.chunk.btTargetFollowing = true
-			end
-			return "{}"
-		end
-		-- DK: a bracketed field forces sequential NEWTABLE insertion, but also removes a
-		-- function's debug name. Padding or more than 32 fields already rule out DUPTABLE.
-		local bracket
-		if keepNewTable and recordAt and hpad == 0 and (not recordsOnly or #items <= 32) then
-			for n, it in items do
-				-- Numeric fields are already bracketed and cannot disable indexSize.
-				if it.k.kind == "string" and (it.v.t ~= "closure" or self.chunk.protos[it.v.proto].debugname ~= it.k.v) then
-					bracket = n
-					break
-				end
-			end
-			if not bracket then
-				-- Every field needs its name. Retry with the first closure bound to a local.
-				local pc = items[recordAt].v.ctorStore
-				if pc then
-					local skip = self.chunk.ctorSkip
-					skip[fctx.p.id] = skip[fctx.p.id] or {}
-					if not skip[fctx.p.id][pc] then
-						skip[fctx.p.id][pc] = true
-						self.retryCtor = true
-					end
-				end
-			end
-		end
-		if intKeys and pad == 0 and not arrayField then
-			local keyed, keyedHpad = self:keyedPositionals(e, items, predArr, predHash, hpad, fctx)
-			if keyed then
-				items, hpad = keyed, keyedHpad
-			end
-		end
-		local out = table.create(positionalPad and hpad or 0, "[1] = nil")
-		-- #254: a dynamic key also suppresses trailing nils; leading and split nils are written before it.
-		local keyedPad = (intKeys or dynKeys) and pad == 0 and not arrayField
-		Printer.appendNils(out, self:leadingArrayPad(e, items, hpad, fctx, keyedPad))
-		local splitPad, splitPadAt = self:splitArrayPad(e, items, predArr, hpad, fctx, keyedPad)
+		local input = if e.templateKeys or (e.ntAux and e.ntAux > 0 and not self.chunk.btTargetOnly)
+			then self:constructorItems(e) else e.items
+		local items, out, splitPad, splitPadAt, hpad, seedKey, seedAt, arrayField, bracket, pad, legacyPad, positionalPad =
+			self:constructorLayout(e, fctx, input)
+		if not items then return "{}" end
 		-- v16k perf_c1 (AY): inside a speculative render the items are rendered once, at fctx.indent + 1
 		local spec = self.specTable and not e.reindented and not e.noSpec
 		local errors0 = self.errors
