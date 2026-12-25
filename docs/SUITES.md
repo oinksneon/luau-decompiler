@@ -42,8 +42,7 @@ Eight more moved with the fixes for [local and register pressure](https://github
 Another three moved with the cross-level table-order fix for #69.
 BT_NEW5 moved with the single-line split constructor fix for #8.
 Six long-loop cases moved after k64–70 triage (pre-migration run 50682240176).
-CZ04 and CZ05 also pass behavior checks but remain in the ledger because
-[both still use the state machine](https://github.com/oinkskibidi/luau-decompiler/actions/runs/50685992865) in all nine configurations.
+CZ04 and CZ05 moved once every long-jump trampoline was threaded, because they no longer use the state machine (#58).
 The DA comparison-chain reproducer for #28 moved to `style.luau` to gate its no-state-machine directive.
 DF_RDCF2 moved to `style.luau` because it checks the absence of `if if`, not just behavior.
 SV10 moved to `style.luau` to check that a folded choice leaves no empty local test (#229).
@@ -126,6 +125,16 @@ five RV_AOD register-pressure cases (k62), twelve large control-flow cases
 G04–G15 (k67), and fifteen DL and R4A_NEW23 cases (k74).
 The two R4A_NEW23 programs also have gated ledger copies under their `DL_` names.
 The other thirteen DL, DLR and DLP fixtures remain deferred.
+Since #58 threads every long-jump trampoline, G04–G07, G11, G14 and G15 are
+structured instead of printed as a state machine. They stay held rather than
+gated: each compiles to 130–166 KB of bytecode per configuration, so gating all
+seven would add roughly a fifth to the suite run and an eighth to the robustness
+checks. CZ04 and CZ05 in `regress.d/0058-trampolined-generic-loops.luau` gate a
+`continue` and an `if` whose trampolines used to be left in place.
+`RD11_long_and_or` in `style.luau` guards against synthetic condition flags.
+Run `python tests/style_r1.py builds/LuauDecompiler_v17_wip.luau tests/regress.d/0058-trampolined-generic-loops.luau`
+to check the return and loop variants' readability directives as well.
+
 [`HELD_GUARDS.tsv`](HELD_GUARDS.tsv) maps each case to its step, merge,
 producer filename and SHA-256 of the entire original producer file.
 

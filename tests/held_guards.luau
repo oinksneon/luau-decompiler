@@ -358,9 +358,9 @@ end
 print(pcall(big, 0, 1))
 
 --== G04_if_value_region_huge_stays_unthreaded
--- SCOPE PIN (lead 2026-11-04): an `if` whose huge body only updates one local is a value region; the structured
--- path for it is quadratic (tryValueRegion / ordered, separate performance item), so CZ leaves the if's
--- trampoline unthreaded: the function is printed as a state machine (correct, ~2 s) as before CZ.
+-- an `if` whose huge body only updates one local is a value region. Was the 2026-11-04 scope pin: while the
+-- structured path for it was quadratic (#29), CZ left the if's trampoline unthreaded and the function printed as a
+-- state machine. Threaded by the #58 fix (every trampoline is threaded): structured. The name predates the fix.
 local T = {a = 1, b = 2, c = 3}
 local function f(c)
 	local acc = 0
@@ -372,7 +372,7 @@ end
 print(f(true), f(false))
 
 --== G05_ifelse_huge
--- if / else with a huge then-branch (unthreaded: state machine)
+-- if / else with a huge then-branch (threaded by the #58 fix: structured; was a state machine)
 local n = 0
 function X() n += 1 end
 local function f(c)
@@ -388,7 +388,7 @@ end
 print(f(0), f(2), n)
 
 --== G06_elseif_huge
--- if / elseif chain with a huge middle branch (unthreaded)
+-- if / elseif chain with a huge middle branch (threaded by the #58 fix: structured; was a state machine)
 local n = 0
 function X() n += 1 end
 local function f(c)
@@ -409,7 +409,7 @@ for c = 0, 4 do print(c, f(c)) end
 print(n)
 
 --== G07_return_in_huge_if
--- returns inside a huge if (unthreaded)
+-- returns inside a huge if (threaded by the #58 fix: structured; was a state machine)
 local n = 0
 function X() n += 1 end
 local function f(c, d)
@@ -467,7 +467,7 @@ end
 print(f(0), f(2), n)
 
 --== G11_while_break_continue_huge
--- while true with break (threaded) and continue (a jump to the latch: unthreaded)
+-- while true with break and continue (a jump to the latch; threaded by the #58 fix, was a state machine at O0)
 local n = 0
 function X() n += 1 end
 local function f(m)
@@ -505,7 +505,8 @@ end
 print(f(0), f(2), n)
 
 --== G14_if_ending_loop_body_huge
--- an if ending a loop body: its forward jump to the latch stays unthreaded (same bytecode as `continue`)
+-- an if ending a loop body: its forward jump to the latch (same bytecode as `continue`) is threaded by the #58
+-- fix: structured; was a state machine
 local n = 0
 function X() n += 1 end
 local function f(m)
@@ -522,7 +523,7 @@ end
 print(f(0), f(3), n)
 
 --== G15_if_huge_calls_body
--- if with a huge body of calls (not a value region; unthreaded)
+-- if with a huge body of calls (not a value region; threaded by the #58 fix: structured; was a state machine)
 local n = 0
 function X() n += 1 end
 local function f(c)
