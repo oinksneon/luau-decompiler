@@ -126,6 +126,12 @@ Ordered reads reached the batch lift, not the final `strictOrder` fallback.
 The one-shot cases reached both tail layouts but not the `relocatedJoin`
 check's unexpected-exit branch.
 
+## Control-flow transform tests (`fuzz_r9`)
+
+The default coverage and readability range is seeds 0–63, eight per family.
+Each long-jump case uses at least 11,000 global calls in one flat block,
+just above the 10,923-call threshold in the [long-loop cases](../tests/regress.d/0027-ledger-long-loops.luau).
+
 ## Judged unreachable from Luau source with this compiler
 
 Later coverage work can skip these counters. Each needs bytecode that the Luau compiler used here (pluau 0.1.2)

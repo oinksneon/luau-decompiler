@@ -146,7 +146,7 @@ same format as `style`, with the respective part name as the first word.
 See [k55 suites](SUITES.md) for case directives, fixture setup and ungated files.
 
 Suite, module and fuzz keys use the failure kind before the colon, not the diagnostic
-text. Use the generator name (`fuzz_r1`, `fuzz_r2`, `fuzz_r3b`, `fuzz_r3a2`, `fuzz_r4`, `fuzz_r5`, `fuzz_r6`, `fuzz_r7`, `fuzz_r8`, `fuzz_r8b`),
+text. Use the generator name (`fuzz_r1`, `fuzz_r2`, `fuzz_r3b`, `fuzz_r3a2`, `fuzz_r4`, `fuzz_r5`, `fuzz_r6`, `fuzz_r7`, `fuzz_r8`, `fuzz_r8b`, `fuzz_r9`),
 not its chunk name. Style and fallback keys identify one case/configuration.
 Historical seeds are tracked by seed number. Robustness uses the truncation
 offset for accepted truncations and non-string errors, or `flip` for a
@@ -242,7 +242,7 @@ This is a snapshot, not a reservation; coordinate concurrent launches.
 ## Hunting new failures (`hunt.yml`)
 
 Provide a repository-relative `build`, `generator` (`fuzz_r1`, `fuzz_r2`,
-`fuzz_r3b`, `fuzz_r3a2`, `fuzz_r4`, `fuzz_r5`, `fuzz_r6`, `fuzz_r7`, `fuzz_r8` or `fuzz_r8b`), `seeds` as `start:count`, 1–8 `shards`,
+`fuzz_r3b`, `fuzz_r3a2`, `fuzz_r4`, `fuzz_r5`, `fuzz_r6`, `fuzz_r7`, `fuzz_r8`, `fuzz_r8b` or `fuzz_r9`), `seeds` as `start:count`, 1–8 `shards`,
 comma-separated `modes`, and optionally a `known` file. For example:
 
 ```sh
@@ -354,6 +354,13 @@ returns, sibling and one-shot tails, staged conditions, threaded tests and
 ordered reads in a large block. Use `--dump SEED`
 to inspect a program. CI runs six seeds per family at all nine configurations.
 
+`fuzz_r9` generates control-flow transform tests. In `seed % 8` order, the
+families cover bounded state dispatch, mixed constant tables, strings built
+from bytes, arithmetic identities, runtime predicates with known outcomes,
+local and upvalue pressure, long jumps and deeply nested closures. Use
+`--dump SEED` to inspect a program. CI runs seeds 0–47 at all nine reference
+configurations and checks that seed 6 emits `JUMPX` at each configuration.
+
 ## Reducing a failure (`reduce.yml`)
 
 Select exactly one source: `case_file` with an exact `case_name`, or
@@ -392,7 +399,8 @@ unchanged. Each of 4 shards decompiles its inputs with both the plain and the
 instrumented build, in normal and forced mode at all nine configs. Any
 difference between the two outputs fails the run. Inputs are the live suite
 (hand, regress, regress.d), `style`, `style_forced`, the module cases and
-fixtures, and about 300 seeds of each generator. `fuzz` scales the generator
+fixtures, and about 300 seeds per generator except `fuzz_r9`, which uses 64
+to limit the number of long-jump cases. `fuzz` scales the generator
 seed counts in percent (100 = the defaults in `GENERATOR_SEEDS`). The
 `coverage-report` artifact maps every counter to `src/` module and line. It
 lists uncovered functions and uncovered branches inside functions that ran,
@@ -406,7 +414,7 @@ ci_dispatch.sh equiv.yml BRANCH -f coverage=true -f new=builds/LuauDecompiler_v1
 ## Readability comparison (`equiv.yml`, `readability=true`)
 
 `tests/readability_r1.py compare` decompiles every coverage-map input
-(suites, style, modules, about 300 seeds of each generator) with `ref` and
+(suites, style, modules and the same generator ranges) with `ref` and
 `new`, in normal mode at all nine configs. It measures both outputs with the
 script's text metrics: state machines, copies, a parenthesized `({})` (not
 a call `f({})`), a `local a = b` copy followed by a field store, named local functions (including
@@ -731,6 +739,7 @@ paths, `TESTS` is a sectioned suite and `SRC` is one standalone source file.
 | `fuzz_r7.py BUILD S N MODES` | Proxy operators, floating-point conditions, interpolation and fractional loops. |
 | `fuzz_r8.py BUILD S N MODES` | Coverage-guided: repeat/continue, reverse constants, kept multret, lazy def-use, method order. |
 | `fuzz_r8b.py BUILD S N MODES` | Retry stages for folded conditions, early exits and shared tails. |
+| `fuzz_r9.py BUILD S N MODES` | Control-flow transform tests, including long jumps, register pressure and nested closures. |
 | `seeds_r1.py BUILD 5 26 62 --modes normal,forced` | Replay selected fuzz_r1 seeds. |
 | `robust_r1.py BUILD TESTS [nflip]` | Check truncations and random corruptions; run under memwatch. |
 | `robust_r2.py BUILD TESTS [nflip] [--shard K/N] [--lane I/L]` | Shardable malformed-input checks. `--list-points` lists truncation counts and hashes without decompiling; `--raw-offsets` appends the comma-separated offsets. |

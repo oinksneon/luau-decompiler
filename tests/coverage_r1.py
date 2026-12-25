@@ -345,6 +345,7 @@ GENERATOR_SEEDS = {
     "fuzz_r7": [(0, 300)],
     "fuzz_r8": [(0, 300)],
     "fuzz_r8b": [(0, 300)],
+    "fuzz_r9": [(0, 64)],
 }
 
 

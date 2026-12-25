@@ -21,6 +21,7 @@ import fuzz_r6
 import fuzz_r7
 import fuzz_r8
 import fuzz_r8b
+import fuzz_r9
 import harness_r3 as H
 import hunt_r1
 import readability_r1
@@ -414,6 +415,19 @@ class WorkflowTools(unittest.TestCase):
 
     def test_r8b_reference(self):
         self.check_reference(fuzz_r8b)
+
+    def test_r9_reference(self):
+        self.check_reference(fuzz_r9)
+
+    def test_r9_jumpx(self):
+        probe, offsets = H.code_offsets(BUILD.read_text())
+        jumpx = probe.load_chunk("return PROBE.OP.JUMPX")()[0]
+        src = fuzz_r9.gen(fuzz_r9.FAMILIES.index(fuzz_r9.giant_jump))
+        for o, g in H.CONFIGS:
+            with self.subTest(O=o, g=g):
+                bc = H.compile_src(src, o, g)
+                self.assertNotEqual(bc[:1], b"\0", bc[:200])
+                self.assertTrue(any(bc[k] == jumpx for k in offsets(bc)))
 
     def check_reference(self, generator):
         seeds = range(6 * len(generator.FAMILIES))
