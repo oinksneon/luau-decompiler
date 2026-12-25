@@ -617,233 +617,189 @@ function Structurer.threadedTests(code)
 	return list
 end
 
-local function analyzeProto(chunk, p)
-	p.bufferedStores = nil
-	for _, i in p.code do
-		if i.unsupported then
-			error(("uses opcode %s at pc %d, which this decompiler does not support"):format(i.unsupported, i.pc), 0)
-		end
-	end
-	-- v16j: debug locals before analysis (de-inlining removes some), for a second analysis (see the end)
-	if not p.locvarsBefore then
-		p.locvarsBefore = { list = p.locvars and table.clone(p.locvars) }
-	end
-	local t = os.clock()
-	local function lap(name)
-		if PROFILE then
-			PROFILE[name] = (PROFILE[name] or 0) + os.clock() - t
-			t = os.clock()
-		end
-	end
-	linkMultret(p)
-	if p.deinlineOn then
-		chunk.inlineCallers[p.id] = nil -- v16k deinline2 BQ4.1: coverage belongs to the final per-proto analysis.
-		if deinline(chunk, p) then
-			linkMultret(p)
-		end
-	end
-	local leaders0 = computeLeaders(p)
-	markConstructors(p, leaders0)
-	lap("prep")
-	local leaders = collapseValueRegions(chunk, p, leaders0) or computeLeaders(p)
-	lap("regions")
-	-- v16k fix_gij RD11 FB1: the retry at the end: J1 jumps to its re-test J2 (Structurer.threadedTests), J2 starts a block
-	if p.unthreadOn then
-		for _, pr in Structurer.threadedTests(p.code) or EMPTY_LIST do
-			local i = table.clone(p.code[pr.j1])
-			i.d = pr.j2 - pr.j1 - 1
-			i.jt = nil
-			p.code[pr.j1] = i
-			leaders[pr.j2] = true
-		end
-	end
-	markConstructors(p, leaders)
-	linkMultret(p)
-	computeDefUse(p, leaders, true)
-	-- v16: variable webs -- definitions of a register that some read can see together form one variable;
-	-- a register reused for an unrelated value (no read sees both) starts a new local when printed
-	do
-		-- Only store links between distinct roots. Most definitions are singletons.
-		local parent = {}
-		local function find(x)
-			local nextKey = parent[x]
-			while nextKey do
-				local grand = parent[nextKey]
-				if not grand then
-					return nextKey
-				end
-				parent[x] = grand
-				x = grand
-				nextKey = parent[x]
+-- v16: variable webs -- definitions of a register that some read can see together form one variable;
+-- a register reused for an unrelated value (no read sees both) starts a new local when printed
+local function buildWebs(p)
+	-- Only store links between distinct roots. Most definitions are singletons.
+	local parent = {}
+	local function find(x)
+		local nextKey = parent[x]
+		while nextKey do
+			local grand = parent[nextKey]
+			if not grand then
+				return nextKey
 			end
-			return x
+			parent[x] = grand
+			x = grand
+			nextKey = parent[x]
 		end
-		local function key(pc, r)
-			return r * 1048576 + pc + 1
+		return x
+	end
+	local function key(pc, r)
+		return r * 1048576 + pc + 1
+	end
+	-- v16k perf_c1 (CB): a lazily analyzed function has no useDefs lists to join: its run joins the same partition
+	local duRun = p.duLazy
+	if duRun and duRun.insns ~= p.insns then
+		duRun = nil
+	end
+	if duRun then
+		duRun.webs(parent, find)
+	end
+	for _, j in (not duRun and p.insns) or NO_REGS do
+		for r, defs in j.useDefs do
+			if #defs > 1 then
+				local base = r * 1048576
+				local a = find(base + defs[1] + 1)
+				for k = 2, #defs do
+					local b = find(base + defs[k] + 1)
+					if a ~= b then
+						parent[a] = b
+						a = b
+					end
+				end
+			end
 		end
-		-- v16k perf_c1 (CB): a lazily analyzed function has no useDefs lists to join: its run joins the same partition
-		local duRun = p.duLazy
-		if duRun and duRun.insns ~= p.insns then
-			duRun = nil
-		end
+	end
+	-- v16i: also captures inside collapsed value regions (regress R056)
+	local refCaptured = refCapturedSet(p)
+	p.refCaptured = refCaptured
+	-- pc range (defs and uses) of every web, and the loops (backward jumps) of the function
+	local lo, hi = {}, {}
+	local back = {}
+	for _, j in p.insns do
+		local jpc = j.pc
+		-- v16k perf_c1 (CB): lazily analyzed: each read's web gets the read's pc (the definitions' pcs come from the
+		-- writes below, the parameter's 0 after the loop) -- what the two loops below give from the lists
 		if duRun then
-			duRun.webs(parent, find)
-		end
-		for _, j in (not duRun and p.insns) or NO_REGS do
-			for r, defs in j.useDefs do
-				if #defs > 1 then
-					local base = r * 1048576
-					local a = find(base + defs[1] + 1)
-					for k = 2, #defs do
-						local b = find(base + defs[k] + 1)
-						if a ~= b then
-							parent[a] = b
-							a = b
-						end
+			for _, r in j.reads do
+				local w = duRun.readWeb(j, r, find)
+				if w ~= nil then
+					local l, h = lo[w], hi[w]
+					if not l or jpc < l then
+						lo[w] = jpc
+					end
+					if not h or jpc > h then
+						hi[w] = jpc
 					end
 				end
 			end
 		end
-		-- v16i: also captures inside collapsed value regions (regress R056)
-		local refCaptured = refCapturedSet(p)
-		p.refCaptured = refCaptured
-		-- pc range (defs and uses) of every web, and the loops (backward jumps) of the function
-		local lo, hi = {}, {}
-		local back = {}
-		for _, j in p.insns do
-			local jpc = j.pc
-			-- v16k perf_c1 (CB): lazily analyzed: each read's web gets the read's pc (the definitions' pcs come from the
-			-- writes below, the parameter's 0 after the loop) -- what the two loops below give from the lists
-			if duRun then
-				for _, r in j.reads do
-					local w = duRun.readWeb(j, r, find)
-					if w ~= nil then
-						local l, h = lo[w], hi[w]
-						if not l or jpc < l then
-							lo[w] = jpc
-						end
-						if not h or jpc > h then
-							hi[w] = jpc
-						end
-					end
-				end
+		-- All reaching definitions share a web. Their writes contribute their own
+		-- pcs below; only the parameter (-1, appended last) has no write.
+		for r, defs in (not duRun and j.useDefs) or NO_REGS do
+			local w = find(r * 1048576 + defs[1] + 1)
+			local mn = defs[#defs] == -1 and 0 or jpc
+			local l, h = lo[w], hi[w]
+			if not l or mn < l then
+				lo[w] = mn
 			end
-			-- All reaching definitions share a web. Their writes contribute their own
-			-- pcs below; only the parameter (-1, appended last) has no write.
-			for r, defs in (not duRun and j.useDefs) or NO_REGS do
-				local w = find(r * 1048576 + defs[1] + 1)
-				local mn = defs[#defs] == -1 and 0 or jpc
-				local l, h = lo[w], hi[w]
-				if not l or mn < l then
-					lo[w] = mn
-				end
-				if not h or jpc > h then
-					hi[w] = jpc
-				end
-			end
-			for _, r in j.writes do -- v16k perf_c1 (CB): = the keys of j.defUses (a lazy table has none yet)
-				local k = r * 1048576 + jpc + 1
-				local w = find(k)
-				local l, h = lo[w], hi[w]
-				if not l or jpc < l then
-					lo[w] = jpc
-				end
-				if not h or jpc > h then
-					hi[w] = jpc
-				end
-			end
-			local t = jumpTarget(j)
-			if t and t <= j.pc then
-				table.insert(back, { t, j.pc })
+			if not h or jpc > h then
+				hi[w] = jpc
 			end
 		end
-		if duRun then
-			for r = 0, p.numparams - 1 do
-				if duRun.paramLive(r) then
-					local w = find(r * 1048576)
-					if not lo[w] or 0 < lo[w] then
-						lo[w] = 0
-					end
-					if not hi[w] or 0 > hi[w] then
-						hi[w] = 0
-					end
+		for _, r in j.writes do -- v16k perf_c1 (CB): = the keys of j.defUses (a lazy table has none yet)
+			local k = r * 1048576 + jpc + 1
+			local w = find(k)
+			local l, h = lo[w], hi[w]
+			if not l or jpc < l then
+				lo[w] = jpc
+			end
+			if not h or jpc > h then
+				hi[w] = jpc
+			end
+		end
+		local t = jumpTarget(j)
+		if t and t <= j.pc then
+			table.insert(back, { t, j.pc })
+		end
+	end
+	if duRun then
+		for r = 0, p.numparams - 1 do
+			if duRun.paramLive(r) then
+				local w = find(r * 1048576)
+				if not lo[w] or 0 < lo[w] then
+					lo[w] = 0
+				end
+				if not hi[w] or 0 > hi[w] then
+					hi[w] = 0
 				end
 			end
 		end
-		p.webOf = function(pc, r)
-			if not pc then
-				return nil
-			end
-			return find(key(pc, r))
+	end
+	p.webOf = function(pc, r)
+		if not pc then
+			return nil
 		end
-		-- v16k fix_scopes D2b: the pc range of a web's definitions and uses
-		p.webSpan = function(w)
-			return lo[w], hi[w]
+		return find(key(pc, r))
+	end
+	-- v16k fix_scopes D2b: the pc range of a web's definitions and uses
+	p.webSpan = function(w)
+		return lo[w], hi[w]
+	end
+	-- the old web is over before the new one starts, and no loop contains both
+	-- v16k perf_c1 (CB, r18): `back` sorted by target with the prefix maximum of the sources (built on the first call):
+	-- some back jump has target <= hi[old] and source >= lo[new] iff the largest source among the targets <= hi[old]
+	-- is >= lo[new] -- the scan of every back jump per call was O(#loops) per assignment
+	local backT, backMax = nil, nil
+	p.websSequential = function(old, new)
+		if not (hi[old] and lo[new]) or hi[old] >= lo[new] then
+			return false
 		end
-		-- the old web is over before the new one starts, and no loop contains both
-		-- v16k perf_c1 (CB, r18): `back` sorted by target with the prefix maximum of the sources (built on the first call):
-		-- some back jump has target <= hi[old] and source >= lo[new] iff the largest source among the targets <= hi[old]
-		-- is >= lo[new] -- the scan of every back jump per call was O(#loops) per assignment
-		local backT, backMax = nil, nil
-		p.websSequential = function(old, new)
-			if not (hi[old] and lo[new]) or hi[old] >= lo[new] then
-				return false
-			end
-			if #back == 0 then
-				return true
-			end
-			if not backT then
-				local sorted = table.clone(back)
-				table.sort(sorted, function(a, b)
-					return a[1] < b[1]
-				end)
-				backT, backMax = {}, {}
-				local m = nil
-				for k, b in sorted do
-					backT[k] = b[1]
-					if m == nil or b[2] > m then
-						m = b[2]
-					end
-					backMax[k] = m
-				end
-			end
-			local h = hi[old]
-			local lo2, hi2 = 1, #backT
-			while lo2 <= hi2 do
-				local mid = (lo2 + hi2) // 2
-				if backT[mid] <= h then
-					lo2 = mid + 1
-				else
-					hi2 = mid - 1
-				end
-			end
-			if hi2 >= 1 and backMax[hi2] >= lo[new] then
-				return false
-			end
+		if #back == 0 then
 			return true
 		end
-	end
-	lap("defuse")
-	p.closureSites, p.hasUnusedHome = nil, nil
-	buildBlocks(chunk, p, leaders)
-	do
-		-- temporaries for rejoined constructors (block statements first, then the structured AST)
-		local tempReg = 1000
-		-- v16k read2: ordinary assignments and Structurer temps do not consume a guessed budget (R2).
-		p.ctorTempOwners = {}
-		p.nextTemp = function()
-			tempReg += 1
-			return tempReg
-		end
-		for _, b in p.blocks do
-			rejoinCtors(b.stmts, p.nextTemp, p)
-			-- v16k integ: read2's rejoinCtors needs p (p.ctorSkip refusal, p.ctorTempOwners): also for the copy
-			if b.dispatchLift then
-				rejoinCtors(b.dispatchLift.stmts, p.nextTemp, p) -- v16k fix_close: the dispatch printer's copy (buildBlocks)
+		if not backT then
+			local sorted = table.clone(back)
+			table.sort(sorted, function(a, b)
+				return a[1] < b[1]
+			end)
+			backT, backMax = {}, {}
+			local m = nil
+			for k, b in sorted do
+				backT[k] = b[1]
+				if m == nil or b[2] > m then
+					m = b[2]
+				end
+				backMax[k] = m
 			end
 		end
+		local h = hi[old]
+		local lo2, hi2 = 1, #backT
+		while lo2 <= hi2 do
+			local mid = (lo2 + hi2) // 2
+			if backT[mid] <= h then
+				lo2 = mid + 1
+			else
+				hi2 = mid - 1
+			end
+		end
+		if hi2 >= 1 and backMax[hi2] >= lo[new] then
+			return false
+		end
+		return true
 	end
-	lap("lift")
+end
+
+local function rejoinBlockCtors(p)
+	-- temporaries for rejoined constructors (block statements first, then the structured AST)
+	local tempReg = 1000
+	-- v16k read2: ordinary assignments and Structurer temps do not consume a guessed budget (R2).
+	p.ctorTempOwners = {}
+	p.nextTemp = function()
+		tempReg += 1
+		return tempReg
+	end
+	for _, b in p.blocks do
+		rejoinCtors(b.stmts, p.nextTemp, p)
+		-- v16k integ: read2's rejoinCtors needs p (p.ctorSkip refusal, p.ctorTempOwners): also for the copy
+		if b.dispatchLift then
+			rejoinCtors(b.dispatchLift.stmts, p.nextTemp, p) -- v16k fix_close: the dispatch printer's copy (buildBlocks)
+		end
+	end
+end
+
+local function structureWithRecovery(chunk, p)
 	local st = Structurer.new(chunk, p)
 	p.ast = st:range(0, p.sizecode, {})
 	-- v16i: try condition temporaries only after ordinary structuring fails; successful existing output and
@@ -936,6 +892,72 @@ local function analyzeProto(chunk, p)
 			st, p.ast = retry, ast
 		end
 	end
+	return st
+end
+
+-- fresh: give p a new code table, so a clone of p taken before the reset keeps the old one (the unthread rollback)
+local function resetToOriginalCode(p, fresh)
+	if fresh then
+		p.code = {}
+	end
+	for pc, i in p.origCode do
+		p.code[pc] = table.clone(i)
+	end
+	p.locvars = p.locvarsBefore.list and table.clone(p.locvarsBefore.list)
+	p.locvarsByReg, p.inlinedLvCache, p.inlinedLvPreps, p.kvInfo, p.insns = nil, nil, nil, nil, nil
+	p.nonConstDefs = nil
+end
+
+local function analyzeProto(chunk, p)
+	p.bufferedStores = nil
+	for _, i in p.code do
+		if i.unsupported then
+			error(("uses opcode %s at pc %d, which this decompiler does not support"):format(i.unsupported, i.pc), 0)
+		end
+	end
+	-- v16j: debug locals before analysis (de-inlining removes some), for a second analysis (see the end)
+	if not p.locvarsBefore then
+		p.locvarsBefore = { list = p.locvars and table.clone(p.locvars) }
+	end
+	local t = os.clock()
+	local function lap(name)
+		if PROFILE then
+			PROFILE[name] = (PROFILE[name] or 0) + os.clock() - t
+			t = os.clock()
+		end
+	end
+	linkMultret(p)
+	if p.deinlineOn then
+		chunk.inlineCallers[p.id] = nil -- v16k deinline2 BQ4.1: coverage belongs to the final per-proto analysis.
+		if deinline(chunk, p) then
+			linkMultret(p)
+		end
+	end
+	local leaders0 = computeLeaders(p)
+	markConstructors(p, leaders0)
+	lap("prep")
+	local leaders = collapseValueRegions(chunk, p, leaders0) or computeLeaders(p)
+	lap("regions")
+	-- v16k fix_gij RD11 FB1: the retry at the end: J1 jumps to its re-test J2 (Structurer.threadedTests), J2 starts a block
+	if p.unthreadOn then
+		for _, pr in Structurer.threadedTests(p.code) or EMPTY_LIST do
+			local i = table.clone(p.code[pr.j1])
+			i.d = pr.j2 - pr.j1 - 1
+			i.jt = nil
+			p.code[pr.j1] = i
+			leaders[pr.j2] = true
+		end
+	end
+	markConstructors(p, leaders)
+	linkMultret(p)
+	computeDefUse(p, leaders, true)
+	buildWebs(p)
+	lap("defuse")
+	p.closureSites, p.hasUnusedHome = nil, nil
+	buildBlocks(chunk, p, leaders)
+	rejoinBlockCtors(p)
+	lap("lift")
+	local st = structureWithRecovery(chunk, p)
 	rejoinCtors(p.ast, p.nextTemp, p) -- v16k read2: share constructor ownership across passes (M/R2).
 	joinMultiAssign(p.ast, p)
 	p.structErrors = st.errors
@@ -947,12 +969,7 @@ local function analyzeProto(chunk, p)
 	-- control flow the structurer cannot express, which would print the state machine: analyze the function again
 	-- from its original code with those regions collapsed as before
 	if st.errors > 0 and p.liveRegionRefused and not p.noLiveRegionRefusal and not p.dispatchOnly then
-		for pc, i in p.origCode do
-			p.code[pc] = table.clone(i)
-		end
-		p.locvars = p.locvarsBefore.list and table.clone(p.locvarsBefore.list)
-		p.locvarsByReg, p.inlinedLvCache, p.inlinedLvPreps, p.kvInfo, p.insns = nil, nil, nil, nil, nil
-		p.nonConstDefs = nil
+		resetToOriginalCode(p, false)
 		p.noLiveRegionRefusal = true
 		return analyzeProto(chunk, p)
 	end
@@ -962,13 +979,7 @@ local function analyzeProto(chunk, p)
 	if st.errors > 0 and not p.unthreadOn and not chunk.noUnthread and Structurer.threadedTests(p.origCode) then
 		local saved = table.clone(p)
 		local callers, hasUnusedHome = chunk.inlineCallers[p.id], chunk.hasUnusedHome
-		p.code = {}
-		for pc, i in p.origCode do
-			p.code[pc] = table.clone(i)
-		end
-		p.locvars = p.locvarsBefore.list and table.clone(p.locvarsBefore.list)
-		p.locvarsByReg, p.inlinedLvCache, p.inlinedLvPreps, p.kvInfo, p.insns = nil, nil, nil, nil, nil
-		p.nonConstDefs = nil
+		resetToOriginalCode(p, true)
 		p.unthreadOn = true
 		local ok = pcall(analyzeProto, chunk, p)
 		if not ok or (p.structErrors or 0) > 0 then
