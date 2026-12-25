@@ -1832,6 +1832,266 @@ local function installUpFunc(chunk, creators, wcount, closuresOf, idOf)
 	end
 end
 
+local function installCaptureChecks(chunk, creators, idOf)
+	-- v16k deinline2: identify the cell/value captured at a unique creation site, through UPVAL captures.
+	local captureSources, captureViews, captureMaps = {}, {}, {}
+	local function captureSource(Q, u, depth)
+		if depth >= 8 then
+			return nil
+		end
+		local row = captureSources[Q]
+		if not row then
+			row = {}
+			captureSources[Q] = row
+		end
+		if row[u] ~= nil then
+			return row[u] or nil
+		end
+		row[u] = false
+		local cr = creators[idOf[Q]]
+		if not cr or #cr ~= 1 then
+			return nil
+		end
+		local X, cap = cr[1].X, cr[1].caps[u + 1]
+		if not cap then
+			return nil
+		end
+		local source
+		if cap.a == 2 then
+			source = captureSource(X, cap.b, depth + 1)
+		elseif cap.a == 0 or cap.a == 1 then
+			source = { X = X, r = cap.b, pc = cr[1].pc, ref = cap.a == 1 }
+		end
+		row[u] = source or false
+		return source
+	end
+	-- v16k deinline2 R20: index original close/back-edge positions once, not once per accepted call.
+	local captureRanges = {}
+	local function captureLowerBound(pcs, pc)
+		local lo, hi = 1, #pcs + 1
+		while lo < hi do
+			local mid = (lo + hi) // 2
+			if pcs[mid] < pc then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return lo
+	end
+	local function sameCapture(a, b)
+		if not a or not b then
+			return nil
+		elseif a == b then
+			return "cell"
+		elseif a.X ~= b.X or a.r ~= b.r then
+			return nil
+		end
+		local X, lo, hi = a.X, math.min(a.pc, b.pc), math.max(a.pc, b.pc)
+		if a.ref and b.ref then
+			-- v16k deinline2: separate REF captures share a cell only without closing or repeated creation.
+			local info = captureRanges[X]
+			if not info then
+				local closes, backPcs, backMin = {}, {}, {}
+				for pc = 0, X.sizecode - 1 do
+					local i = X.origCode[pc]
+					if not i then
+						continue
+					end
+					if i.op == OP.CLOSEUPVALS then
+						table.insert(closes, { pc = pc, r = i.a })
+					end
+					local t = jumpTarget(i)
+					if t and t <= pc then
+						table.insert(backPcs, pc)
+						table.insert(backMin, t)
+					end
+				end
+				-- The earliest target among edges ending at/after lo detects every overlap with [lo, hi].
+				for n = #backMin - 1, 1, -1 do
+					backMin[n] = math.min(backMin[n], backMin[n + 1])
+				end
+				info = { closes = closes, byReg = {}, backPcs = backPcs, backMin = backMin }
+				captureRanges[X] = info
+			end
+			local pcs = info.byReg[a.r]
+			if not pcs then
+				pcs = {}
+				for _, close in info.closes do
+					if close.r <= a.r then
+						table.insert(pcs, close.pc)
+					end
+				end
+				info.byReg[a.r] = pcs
+			end
+			local close = pcs[captureLowerBound(pcs, lo + 1)]
+			if close and close < hi then
+				return nil
+			end
+			local target = info.backMin[captureLowerBound(info.backPcs, lo)]
+			if target and target <= hi then
+				return nil
+			end
+			return "cell"
+		elseif not a.ref and not b.ref then
+			-- v16k deinline2: do not prepopulate the live proto's timing-sensitive keepsValueFrom cache.
+			local view = captureViews[X]
+			if not view then
+				view = { code = X.origCode }
+				captureViews[X] = view
+			end
+			if keepsValueFrom(view, lo, a.r) then
+				return "value"
+			end
+		end
+		return nil
+	end
+	-- v16k deinline2 CD: a CAPTURE register must still denote that captured cell/value at the inline site.
+	chunk.inlineBindingSafe = function(Q, P, defpc, caps, sitepc)
+		if not dominatesCreation(Q, defpc, sitepc) then
+			return false
+		end
+		local needs = P.diCaptureNeeds
+		if not needs then
+			needs = {}
+			for _, i in P.origCode do
+				if i.op == OP.GETUPVAL or i.op == OP.SETUPVAL then
+					needs[i.b] = needs[i.b] or i.op == OP.SETUPVAL
+				end
+			end
+			P.diCaptureNeeds = needs
+		end
+		for u, writes in needs do
+			local cap = caps[u + 1]
+			if not cap then
+				return false
+			elseif cap.kind == "up" then
+				-- The caller operand is checked against this CAPTURE_UPVAL index, never the callee's u.
+				if cap.i < 0 or cap.i >= Q.nups then
+					return false
+				end
+			else
+				local source = { X = Q, r = cap.r, pc = defpc, ref = cap.ref }
+				local current = { X = Q, r = cap.r, pc = sitepc, ref = cap.ref }
+				local kind = sameCapture(source, current)
+				if not kind or (writes and kind ~= "cell") then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	chunk.outerCaps = function(Q, P)
+		if P.nups == 0 then
+			return EMPTY_LIST
+		end
+		local row = captureMaps[Q]
+		if not row then
+			row = {}
+			captureMaps[Q] = row
+		end
+		if row[P] ~= nil then
+			return row[P] or nil
+		end
+		row[P] = false
+		local needs, caps = {}, {}
+		for _, i in P.origCode do
+			if i.op == OP.GETUPVAL or i.op == OP.SETUPVAL then
+				needs[i.b] = needs[i.b] or i.op == OP.SETUPVAL
+			end
+		end
+		-- v16k deinline2: folded-away captures need no counterpart; SETUPVAL needs the same cell, not a copy.
+		for u, writes in needs do
+			local source = captureSource(P, u, 0)
+			local found = false
+			for v = 0, Q.nups - 1 do
+				local kind = sameCapture(source, captureSource(Q, v, 0))
+				if kind and (not writes or kind == "cell") then
+					caps[u + 1] = { kind = "up", i = v }
+					found = true
+					break
+				end
+			end
+			if not found then
+				return nil
+			end
+		end
+		row[P] = caps
+		return caps
+	end
+end
+
+local function installOuterFuncs(chunk, creators, idOf)
+	-- local functions of enclosing functions that Q can see without capturing them (the compiler inlines
+	-- calls without necessarily retaining an upvalue for the function itself)
+	-- v16k deinline2: used callee upvalues are mapped separately by outerCaps.
+	local localFuncsOf = {} -- X -> { {pc, r, P} } closures whose register keeps the function
+	local function localFuncs(X)
+		local l = localFuncsOf[X]
+		if not l then
+			l = {}
+			for pc, i in X.code do
+				if (i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE) and keepsValueFrom(X, pc, i.a) then
+					local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
+					local P = pid and chunk.protos[pid]
+					if P then -- v16k deinline2: outerCaps checks captured callees for this particular caller.
+						table.insert(l, { pc = pc, r = i.a, P = P, pid = pid })
+					end
+				end
+			end
+			localFuncsOf[X] = l
+		end
+		return l
+	end
+	chunk.outerFuncs = function(Q)
+		local out = {}
+		local cur, depth = Q, 0
+		while depth < 8 do
+			depth += 1
+			local cr = creators[idOf[cur]]
+			if not cr or #cr ~= 1 then
+				break
+			end
+			local X = cr[1].X
+			local createPc = cr[1].pc
+			if createPc then
+				for _, lf in localFuncs(X) do
+					if lf.P ~= Q and dominatesCreation(X, lf.pc, createPc) then
+						-- v16k deinline2: only expose enclosing functions whose used captures are available here.
+						local caps = chunk.outerCaps(Q, lf.P)
+						if caps then
+							table.insert(out, { X = X, pc = lf.pc, r = lf.r, P = lf.P, caps = caps })
+						end
+					end
+				end
+			end
+			cur = X
+		end
+		return out
+	end
+	-- v16j perf: the levels chunk.outerFuncs(Q) walks (same order, same stop conditions; localFuncs(X) is built at
+	-- the same moment), for deinline's indexed fast path, which applies lf.P ~= Q and dominatesCreation itself.
+	-- Keep in sync with outerFuncs (diFastCands relies on it).
+	chunk.outerLevels = function(Q)
+		local out = {}
+		local cur, depth = Q, 0
+		while depth < 8 do
+			depth += 1
+			local cr = creators[idOf[cur]]
+			if not cr or #cr ~= 1 then
+				break
+			end
+			local X = cr[1].X
+			local createPc = cr[1].pc
+			if createPc then
+				table.insert(out, { X = X, createPc = createPc, funcs = localFuncs(X) })
+			end
+			cur = X
+		end
+		return out
+	end
+end
+
 -- v16j: a print-time scope failure retries from bytecode with only the unsafe outer call sites disabled.
 -- No placeholder from that attempt is returned (regress RDI11_definition_outside_printed_scope).
 local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, forceRefusals)
@@ -1884,260 +2144,8 @@ local function decompileOnce(bytecode, options, outerSkip, clock0, ctorSkip, for
 	do
 		local creators, wcount, closuresOf, idOf = indexClosureCreators(chunk)
 		installUpFunc(chunk, creators, wcount, closuresOf, idOf)
-		-- v16k deinline2: identify the cell/value captured at a unique creation site, through UPVAL captures.
-		local captureSources, captureViews, captureMaps = {}, {}, {}
-		local function captureSource(Q, u, depth)
-			if depth >= 8 then
-				return nil
-			end
-			local row = captureSources[Q]
-			if not row then
-				row = {}
-				captureSources[Q] = row
-			end
-			if row[u] ~= nil then
-				return row[u] or nil
-			end
-			row[u] = false
-			local cr = creators[idOf[Q]]
-			if not cr or #cr ~= 1 then
-				return nil
-			end
-			local X, cap = cr[1].X, cr[1].caps[u + 1]
-			if not cap then
-				return nil
-			end
-			local source
-			if cap.a == 2 then
-				source = captureSource(X, cap.b, depth + 1)
-			elseif cap.a == 0 or cap.a == 1 then
-				source = { X = X, r = cap.b, pc = cr[1].pc, ref = cap.a == 1 }
-			end
-			row[u] = source or false
-			return source
-		end
-		-- v16k deinline2 R20: index original close/back-edge positions once, not once per accepted call.
-		local captureRanges = {}
-		local function captureLowerBound(pcs, pc)
-			local lo, hi = 1, #pcs + 1
-			while lo < hi do
-				local mid = (lo + hi) // 2
-				if pcs[mid] < pc then
-					lo = mid + 1
-				else
-					hi = mid
-				end
-			end
-			return lo
-		end
-		local function sameCapture(a, b)
-			if not a or not b then
-				return nil
-			elseif a == b then
-				return "cell"
-			elseif a.X ~= b.X or a.r ~= b.r then
-				return nil
-			end
-			local X, lo, hi = a.X, math.min(a.pc, b.pc), math.max(a.pc, b.pc)
-			if a.ref and b.ref then
-				-- v16k deinline2: separate REF captures share a cell only without closing or repeated creation.
-				local info = captureRanges[X]
-				if not info then
-					local closes, backPcs, backMin = {}, {}, {}
-					for pc = 0, X.sizecode - 1 do
-						local i = X.origCode[pc]
-						if not i then
-							continue
-						end
-						if i.op == OP.CLOSEUPVALS then
-							table.insert(closes, { pc = pc, r = i.a })
-						end
-						local t = jumpTarget(i)
-						if t and t <= pc then
-							table.insert(backPcs, pc)
-							table.insert(backMin, t)
-						end
-					end
-					-- The earliest target among edges ending at/after lo detects every overlap with [lo, hi].
-					for n = #backMin - 1, 1, -1 do
-						backMin[n] = math.min(backMin[n], backMin[n + 1])
-					end
-					info = { closes = closes, byReg = {}, backPcs = backPcs, backMin = backMin }
-					captureRanges[X] = info
-				end
-				local pcs = info.byReg[a.r]
-				if not pcs then
-					pcs = {}
-					for _, close in info.closes do
-						if close.r <= a.r then
-							table.insert(pcs, close.pc)
-						end
-					end
-					info.byReg[a.r] = pcs
-				end
-				local close = pcs[captureLowerBound(pcs, lo + 1)]
-				if close and close < hi then
-					return nil
-				end
-				local target = info.backMin[captureLowerBound(info.backPcs, lo)]
-				if target and target <= hi then
-					return nil
-				end
-				return "cell"
-			elseif not a.ref and not b.ref then
-				-- v16k deinline2: do not prepopulate the live proto's timing-sensitive keepsValueFrom cache.
-				local view = captureViews[X]
-				if not view then
-					view = { code = X.origCode }
-					captureViews[X] = view
-				end
-				if keepsValueFrom(view, lo, a.r) then
-					return "value"
-				end
-			end
-			return nil
-		end
-		-- v16k deinline2 CD: a CAPTURE register must still denote that captured cell/value at the inline site.
-		chunk.inlineBindingSafe = function(Q, P, defpc, caps, sitepc)
-			if not dominatesCreation(Q, defpc, sitepc) then
-				return false
-			end
-			local needs = P.diCaptureNeeds
-			if not needs then
-				needs = {}
-				for _, i in P.origCode do
-					if i.op == OP.GETUPVAL or i.op == OP.SETUPVAL then
-						needs[i.b] = needs[i.b] or i.op == OP.SETUPVAL
-					end
-				end
-				P.diCaptureNeeds = needs
-			end
-			for u, writes in needs do
-				local cap = caps[u + 1]
-				if not cap then
-					return false
-				elseif cap.kind == "up" then
-					-- The caller operand is checked against this CAPTURE_UPVAL index, never the callee's u.
-					if cap.i < 0 or cap.i >= Q.nups then
-						return false
-					end
-				else
-					local source = { X = Q, r = cap.r, pc = defpc, ref = cap.ref }
-					local current = { X = Q, r = cap.r, pc = sitepc, ref = cap.ref }
-					local kind = sameCapture(source, current)
-					if not kind or (writes and kind ~= "cell") then
-						return false
-					end
-				end
-			end
-			return true
-		end
-		chunk.outerCaps = function(Q, P)
-			if P.nups == 0 then
-				return EMPTY_LIST
-			end
-			local row = captureMaps[Q]
-			if not row then
-				row = {}
-				captureMaps[Q] = row
-			end
-			if row[P] ~= nil then
-				return row[P] or nil
-			end
-			row[P] = false
-			local needs, caps = {}, {}
-			for _, i in P.origCode do
-				if i.op == OP.GETUPVAL or i.op == OP.SETUPVAL then
-					needs[i.b] = needs[i.b] or i.op == OP.SETUPVAL
-				end
-			end
-			-- v16k deinline2: folded-away captures need no counterpart; SETUPVAL needs the same cell, not a copy.
-			for u, writes in needs do
-				local source = captureSource(P, u, 0)
-				local found = false
-				for v = 0, Q.nups - 1 do
-					local kind = sameCapture(source, captureSource(Q, v, 0))
-					if kind and (not writes or kind == "cell") then
-						caps[u + 1] = { kind = "up", i = v }
-						found = true
-						break
-					end
-				end
-				if not found then
-					return nil
-				end
-			end
-			row[P] = caps
-			return caps
-		end
-		-- local functions of enclosing functions that Q can see without capturing them (the compiler inlines
-		-- calls without necessarily retaining an upvalue for the function itself)
-		-- v16k deinline2: used callee upvalues are mapped separately by outerCaps.
-		local localFuncsOf = {} -- X -> { {pc, r, P} } closures whose register keeps the function
-		local function localFuncs(X)
-			local l = localFuncsOf[X]
-			if not l then
-				l = {}
-				for pc, i in X.code do
-					if (i.op == OP.NEWCLOSURE or i.op == OP.DUPCLOSURE) and keepsValueFrom(X, pc, i.a) then
-						local pid = i.op == OP.NEWCLOSURE and X.p[i.d] or (X.k[i.d] and X.k[i.d].proto)
-						local P = pid and chunk.protos[pid]
-						if P then -- v16k deinline2: outerCaps checks captured callees for this particular caller.
-							table.insert(l, { pc = pc, r = i.a, P = P, pid = pid })
-						end
-					end
-				end
-				localFuncsOf[X] = l
-			end
-			return l
-		end
-		chunk.outerFuncs = function(Q)
-			local out = {}
-			local cur, depth = Q, 0
-			while depth < 8 do
-				depth += 1
-				local cr = creators[idOf[cur]]
-				if not cr or #cr ~= 1 then
-					break
-				end
-				local X = cr[1].X
-				local createPc = cr[1].pc
-				if createPc then
-					for _, lf in localFuncs(X) do
-						if lf.P ~= Q and dominatesCreation(X, lf.pc, createPc) then
-							-- v16k deinline2: only expose enclosing functions whose used captures are available here.
-							local caps = chunk.outerCaps(Q, lf.P)
-							if caps then
-								table.insert(out, { X = X, pc = lf.pc, r = lf.r, P = lf.P, caps = caps })
-							end
-						end
-					end
-				end
-				cur = X
-			end
-			return out
-		end
-		-- v16j perf: the levels chunk.outerFuncs(Q) walks (same order, same stop conditions; localFuncs(X) is built at
-		-- the same moment), for deinline's indexed fast path, which applies lf.P ~= Q and dominatesCreation itself.
-		-- Keep in sync with outerFuncs (diFastCands relies on it).
-		chunk.outerLevels = function(Q)
-			local out = {}
-			local cur, depth = Q, 0
-			while depth < 8 do
-				depth += 1
-				local cr = creators[idOf[cur]]
-				if not cr or #cr ~= 1 then
-					break
-				end
-				local X = cr[1].X
-				local createPc = cr[1].pc
-				if createPc then
-					table.insert(out, { X = X, createPc = createPc, funcs = localFuncs(X) })
-				end
-				cur = X
-			end
-			return out
-		end
+		installCaptureChecks(chunk, creators, idOf)
+		installOuterFuncs(chunk, creators, idOf)
 	end
 	chunk.noUnthread = options.forceDispatch and true or nil -- v16k fix_gij RD11 FB1: normal printing only
 	for id = 0, #chunk.protos do
