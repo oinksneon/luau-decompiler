@@ -30,18 +30,21 @@ original text. Use the module with the Luau CLI, through Python's `pluau`, or
 as a Roblox ModuleScript. It supports bytecode versions 3–6, types versions
 1–3 and automatic detection of client-encoded opcodes (`op * 227 mod 256`).
 
-Start with [v16j stable](builds/LuauDecompiler_v16j_verified.luau). It passed
-the November 2, 2026 gate on its frozen suite, not the newer live regressions.
+Start with [v17 stable](builds/LuauDecompiler_v17_verified.luau). It passed
+the December 25, 2026 full strict gate on the live 2,529-case suite.
 [v17_wip](builds/LuauDecompiler_v17_wip.luau) is the development build,
-generated from [src/](src/). [v15d](builds/LuauDecompiler_v15d_verified.luau) is the
-previous stable build and historical speed reference. See [build hashes and scope of
+generated from [src/](src/). [v16j](builds/LuauDecompiler_v16j_verified.luau) is the
+previous stable build and speed/scaling reference, and
+[v15d](builds/LuauDecompiler_v15d_verified.luau) is the earlier stable build and
+historical speed reference. See [build hashes and scope of
 verification](builds/BUILDS.md).
 
 ## The owner's involvement
 
 The project owner doesn't write the decompiler, its tests or its reviews. The owner set the goal and
 the ground rules: behaviour first, readability second and speed third; one pull request per fix;
-every change reviewed by a different model; nothing promoted to stable without passing every test.
+every change reviewed by a different model; nothing promoted to stable without passing the full strict
+correctness gate and meeting the promotion checklist.
 The owner also chose the models and suggested changes to how the agents work, such as adding
 sub-orchestrators, giving new bugs to a triage model first, testing scaling as well as speed, and
 refactoring once v17 is stable.
@@ -54,7 +57,7 @@ adapted or declined each one after checking it against measurements and the proj
 In a Luau script next to `builds/`, supply the raw bytecode as a binary string:
 
 ```luau
-local Decompiler = require("./builds/LuauDecompiler_v16j_verified")
+local Decompiler = require("./builds/LuauDecompiler_v17_verified")
 -- In Roblox, require the ModuleScript instance instead.
 local source = Decompiler.decompile(bytecode, {
     opcodeKey = nil, -- auto; 227 for client opcodes, false for plain
@@ -76,7 +79,7 @@ For the Python tools, use Python 3.12 and run from the repository root:
 
 ```sh
 python -m pip install -r requirements.txt
-build=builds/LuauDecompiler_v16j_verified.luau
+build=builds/LuauDecompiler_v17_verified.luau
 python tests/decompile_r1.py "$build" input.luac output.luau --opts 'header = false'
 python tools/decompile_batch.py "$build" inputs/ -o out/ --ext .luac,.bin -j 2
 ```
@@ -88,7 +91,7 @@ to `--opts`. A successful syntax check alone does not prove equivalence.
 
 ## Development
 
-For the [modular v17 work in progress](docs/MODULES.md), edit `src/`, run
+For the [modular development source](docs/MODULES.md), edit `src/`, run
 `python build.py` from the repository root and commit the source changes with
 `builds/LuauDecompiler_v17_wip.luau`. **Never hand-edit the generated build.**
 To port an existing single-file patch, use `python bundle/port.py fix.diff
