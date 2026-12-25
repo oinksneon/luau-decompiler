@@ -17594,6 +17594,224 @@ function Printer:loopExitClose(s, fctx)
 	end
 end
 
+function Printer.undoIfBranch(branch, fctx, log, mark, ended, caps, capMark, joinedCaps)
+	local captured = #caps > capMark
+	if #log <= mark and not captured then
+		return capMark, joinedCaps -- No exit analysis for branches without closes or captures.
+	end
+	local ex = listExits(branch)
+	if captured then
+		local later = bit32.band(ex, EXIT_NORMAL + EXIT_BREAK + EXIT_CONTINUE) ~= 0
+		local last = #caps
+		-- Compact loop-carried marks in place so an enclosing if can still undo them.
+		for k = capMark + 1, last do
+			local v = caps[k]
+			if later and survivesIteration(fctx.blockStack, v.scope) then
+				capMark += 1
+				caps[capMark] = v
+			else
+				v.capturedVal = false
+				if later then
+					joinedCaps = joinedCaps or {}
+					table.insert(joinedCaps, v)
+				end
+			end
+		end
+		for k = capMark + 1, last do
+			caps[k] = nil
+		end
+	end
+	local carry = bit32.band(ex, EXIT_BREAK + EXIT_CONTINUE) ~= 0 and fctx.loopCarry
+	local reaches = bit32.band(ex, EXIT_NORMAL) ~= 0 or (bit32.band(ex, EXIT_BREAK + EXIT_CONTINUE) ~= 0 and not carry)
+	for k = #log, mark + 1, -1 do
+		local v = log[k]
+		v.dead = false
+		if reaches then
+			table.insert(ended, v)
+		end
+		if carry then
+			table.insert(carry, v)
+		end
+		log[k] = nil
+	end
+	return capMark, joinedCaps
+end
+
+-- v16j: an inner `if` whose hoisted registers all have a variable already declares nothing: it can be an
+-- `elseif` too (`local kind` + `if .. then kind = .. elseif .. then kind = .. else kind = .. end`; style_names
+-- SN021)
+function Printer.elseifDeclaresNothing(st, fctx)
+	for _, h in Printer.captureHoists(st, fctx) or EMPTY_LIST do
+		if not fctx:activeVar(h.r) then
+			return false
+		end
+	end
+	return true
+end
+
+-- a live local captured by value is still the right variable if the loop never writes its register
+function Printer.isReadOnlyCaptured(s, fctx, r)
+	local v = fctx:lookup(r)
+	if not (v and not v.dead and v.capturedVal) then
+		return false
+	end
+	local insns = fctx.p.insns or EMPTY_LIST
+	for n = Printer.insnsFrom(insns, s.s), #insns do -- v16k perf: only [s.s, s.m) (see Printer.insnsFrom)
+		local i = insns[n]
+		if i.pc >= s.m then
+			break
+		end
+		if not i.dead then
+			for _, w in i.writes do
+				if w == r then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
+function Printer:prepareRepeat(s, fctx, out)
+	local function hasContinue(list)
+		for _, st in list do
+			if st.t == "continue" then
+				return true
+			elseif st.t == "if" and (hasContinue(st.thenB) or (st.elseB and hasContinue(st.elseB))) then
+				return true
+			end
+		end
+		return false
+	end
+	if hasContinue(s.body) then
+		local names = {}
+		for r in summarize(s.cond).regs do
+			if not fctx:activeVar(r) and not Printer.isReadOnlyCaptured(s, fctx, r) then
+				local dn = fctx:debugName(r, s.pc - 1)
+				local name = fctx:uniqueName(dn or "v", dn == nil)
+				fctx:declare(r, name)
+				table.insert(names, name)
+			end
+		end
+		if #names > 0 then
+			table.sort(names)
+			self:line(out, fctx, "local " .. table.concat(names, ", "))
+		end
+	end
+end
+
+-- Both for headers leave the iterator scope open for Printer:stmt to print the body.
+function Printer:beginNumericFor(s, fctx, out)
+	local header = self:expr(s.start, fctx, 0) .. ", " .. self:expr(s.limit, fctx, 0)
+	if not (s.step.t == "k" and s.step.kind == "number" and s.step.v == 1) then
+		header ..= ", " .. self:expr(s.step, fctx, 0)
+	end
+	-- v16k fix-f (review R5 sibling): Luau -O2 unrolls a numeric `for` whose start, limit and step fold into
+	-- numbers (Compiler.cpp tryCompileUnrolledFor: at most 25 iterations within a cost limit, loop variable never
+	-- written) and binds the loop variable as a number constant in every copy of the body: `math.abs(i)`,
+	-- `if i == 2 then 10 else 20` fold there. Iteration count and cost are not mirrored (unknown = may fold)
+	local fixf = Printer.fixf
+	local fixfUnroll = fixf.always -- review R6: the condition under which all three fold into numbers
+	for _, b in { s.start, s.limit, s.step } do
+		local c = fixf.number(fixf.fold(b, fctx))
+		fixfUnroll = c and fixfUnroll and fixf.all(fixfUnroll, c)
+	end
+	-- v12: per-iteration scope reset happens before the loop variable exists (regress R012)
+	self:freshLoopRegs(s.body, fctx, nil, s.s, s.m)
+	fctx:pushScope()
+	local name = fctx:debugName(s.reg, s.pc - 1, s.m)
+	if not name then
+		for _, cand in { "i", "j", "k", "l", "m", "n" } do
+			if not fctx:isTaken(cand) then
+				name = cand
+				break
+			end
+		end
+	end
+	name = fctx:uniqueName(name or "i")
+	local lv = fctx:declare(s.reg, name)
+	-- v16k fix-f v4: always a number at run time (FORNPREP checks), untyped for Luau (Printer:fixfResolve)
+	lv.fixfLoop = true
+	lv.dgIterator = s.start.t == "k" and s.start.v == 1 and s.limit.t == "k"
+		and s.limit.kind == "number" and s.limit.v <= 16 and s.step.t == "k" and s.step.v == 1
+	if fixfUnroll then
+		lv.fixfFolds = { N = fixfUnroll } -- v16k fix-f (review R5 sibling): a number constant per unrolled copy
+		lv.fixfNaN = false -- v16k fix-f v3.4: never a NaN inside the body (a NaN start never enters the loop)
+	end
+	self:line(out, fctx, "for " .. name .. " = " .. header .. " do")
+end
+
+function Printer:beginGenericFor(s, fctx, out)
+	local exprs = self:exprList(s.exprs, fctx)
+	-- v12: before the loop variables are declared (regress R012)
+	self:freshLoopRegs(s.body, fctx, nil, s.s, s.m)
+	fctx:pushScope()
+	local first = s.exprs[1]
+	local isPairs, isIpairs = false, s.prep == OP.FORGPREP_INEXT
+	local coll = first
+	if first and first.t == "call" and first.fn and first.fn.t == "global" then
+		if first.fn.name == "ipairs" then
+			isIpairs = true
+			coll = first.args[1]
+		elseif first.fn.name == "pairs" then
+			isPairs = true
+			coll = first.args[1]
+		end
+	elseif first and first.t == "global" and first.name == "next" then
+		isPairs = true
+		coll = s.exprs[2]
+	end
+	local valueName = singular(coll and inferName(coll, fctx))
+	if valueName then
+		valueName = lowerFirst(valueName)
+	end
+	local loopInsn = fctx.p.code[s.loopPc]
+	local names = {}
+	-- v15d: a loop variable the body assigns to (`for _, v in pairs(t) do v = nil end`) is not "unused":
+	-- naming it `_` / dropping it would print a misleading `_ = nil`
+	local writtenInBody = {}
+	local insns = fctx.p.insns or EMPTY_LIST
+	-- v16k perf: only the instructions with s.pc < pc < s.loopPc (pcs are integers; see Printer.insnsFrom)
+	for n = Printer.insnsFrom(insns, s.pc + 1), #insns do
+		local i = insns[n]
+		if i.pc >= s.loopPc then
+			break
+		end
+		if not i.dead then
+			for _, w in i.writes do
+				writtenInBody[w] = true
+			end
+		end
+	end
+	for n, r in s.regs do
+		local used = (loopInsn.defUses and loopInsn.defUses[r] and #loopInsn.defUses[r] > 0) or writtenInBody[r]
+		local name = fctx:debugName(r, s.pc - 1, s.m)
+		if not name then
+			if not used then
+				name = "_"
+			elseif n == 1 and (#s.regs > 1 or isPairs or isIpairs
+				or (#s.exprs == 1 and first and first.t ~= "call")) then
+				-- v15: the only variable of `for k in pairs(t)` / `for k in t` is the key
+				name = isIpairs and "i" or "k"
+			elseif n == 2 or #s.regs == 1 then
+				name = valueName or "v"
+			else
+				name = "v" .. n
+			end
+		end
+		name = fctx:uniqueName(name)
+		fctx:declare(r, name)
+		table.insert(names, name)
+	end
+	-- v15: trailing unused variables carry no information (`for k, _ in pairs(t)` -> `for k in pairs(t)`);
+	-- the iterator is still called the same way, only fewer results are kept
+	local shown = #names
+	while shown > 1 and names[shown] == "_" do
+		shown -= 1
+	end
+	self:line(out, fctx, "for " .. table.concat(names, ", ", 1, shown) .. " in " .. exprs .. " do")
+end
+
 function Printer:stmt(s, fctx, out, isLast)
 	fctx.seq = (fctx.seq or 0) + 1
 	local t = s.t
@@ -17667,79 +17885,27 @@ function Printer:stmt(s, fctx, out, isLast)
 		self:line(out, fctx, "if " .. self:expr(s.cond, fctx, 0) .. " then")
 		local capMark = #caps
 		local joinedCaps
-		local function undoBranch(branch)
-			local captured = #caps > capMark
-			if #log <= mark and not captured then
-				return -- No exit analysis for branches without closes or captures.
-			end
-			local ex = listExits(branch)
-			if captured then
-				local later = bit32.band(ex, EXIT_NORMAL + EXIT_BREAK + EXIT_CONTINUE) ~= 0
-				local last = #caps
-				-- Compact loop-carried marks in place so an enclosing if can still undo them.
-				for k = capMark + 1, last do
-					local v = caps[k]
-					if later and survivesIteration(fctx.blockStack, v.scope) then
-						capMark += 1
-						caps[capMark] = v
-					else
-						v.capturedVal = false
-						if later then
-							joinedCaps = joinedCaps or {}
-							table.insert(joinedCaps, v)
-						end
-					end
-				end
-				for k = capMark + 1, last do
-					caps[k] = nil
-				end
-			end
-			local carry = bit32.band(ex, EXIT_BREAK + EXIT_CONTINUE) ~= 0 and fctx.loopCarry
-			local reaches = bit32.band(ex, EXIT_NORMAL) ~= 0 or (bit32.band(ex, EXIT_BREAK + EXIT_CONTINUE) ~= 0 and not carry)
-			for k = #log, mark + 1, -1 do
-				local v = log[k]
-				v.dead = false
-				if reaches then
-					table.insert(ended, v)
-				end
-				if carry then
-					table.insert(carry, v)
-				end
-				log[k] = nil
-			end
-		end
 		-- v16k fix_scopes D2b: the pc range of the if-statement for the branches (otherWeb; nil without one)
 		local rng = s.s and s.m and { s.s, s.m } or nil
 		fctx.loopRange = rng
 		self:nested(s.thenB, fctx, out)
-		undoBranch(s.thenB)
+		capMark, joinedCaps = Printer.undoIfBranch(s.thenB, fctx, log, mark, ended, caps, capMark, joinedCaps)
 		local elseB = s.elseB
-		-- v16j: an inner `if` whose hoisted registers all have a variable already declares nothing: it can be an
-		-- `elseif` too (`local kind` + `if .. then kind = .. elseif .. then kind = .. else kind = .. end`; style_names
-		-- SN021)
-		local function declaresNothing(st)
-			for _, h in Printer.captureHoists(st, fctx) or EMPTY_LIST do
-				if not fctx:activeVar(h.r) then
-					return false
-				end
-			end
-			return true
-		end
-		while elseB and #elseB == 1 and elseB[1].t == "if" and declaresNothing(elseB[1]) do
+		while elseB and #elseB == 1 and elseB[1].t == "if" and Printer.elseifDeclaresNothing(elseB[1], fctx) do
 			local e2 = elseB[1]
 			self:line(out, fctx, "elseif " .. self:expr(e2.cond, fctx, 0) .. " then")
 			capMark = #caps
 			rng = e2.s and e2.m and { e2.s, e2.m } or nil
 			fctx.loopRange = rng
 			self:nested(e2.thenB, fctx, out)
-			undoBranch(e2.thenB)
+			capMark, joinedCaps = Printer.undoIfBranch(e2.thenB, fctx, log, mark, ended, caps, capMark, joinedCaps)
 			elseB = e2.elseB
 		end
 		if elseB and #elseB > 0 then
 			self:line(out, fctx, "else")
 			fctx.loopRange = rng
 			self:nested(elseB, fctx, out)
-			undoBranch(elseB)
+			capMark, joinedCaps = Printer.undoIfBranch(elseB, fctx, log, mark, ended, caps, capMark, joinedCaps)
 		end
 		if joinedCaps then
 			for _, v in joinedCaps do
@@ -17769,53 +17935,7 @@ function Printer:stmt(s, fctx, out, isLast)
 		self:line(out, fctx, "end")
 	elseif t == "repeat" then
 		self:hoist(s, fctx, out)
-		local function hasContinue(list)
-			for _, st in list do
-				if st.t == "continue" then
-					return true
-				elseif st.t == "if" and (hasContinue(st.thenB) or (st.elseB and hasContinue(st.elseB))) then
-					return true
-				end
-			end
-			return false
-		end
-		if hasContinue(s.body) then
-			local names = {}
-			-- a live local captured by value is still the right variable if the loop never writes its register
-			local function readOnlyCaptured(r)
-				local v = fctx:lookup(r)
-				if not (v and not v.dead and v.capturedVal) then
-					return false
-				end
-				local insns = fctx.p.insns or EMPTY_LIST
-				for n = Printer.insnsFrom(insns, s.s), #insns do -- v16k perf: only [s.s, s.m) (see Printer.insnsFrom)
-					local i = insns[n]
-					if i.pc >= s.m then
-						break
-					end
-					if not i.dead then
-						for _, w in i.writes do
-							if w == r then
-								return false
-							end
-						end
-					end
-				end
-				return true
-			end
-			for r in summarize(s.cond).regs do
-				if not fctx:activeVar(r) and not readOnlyCaptured(r) then
-					local dn = fctx:debugName(r, s.pc - 1)
-					local name = fctx:uniqueName(dn or "v", dn == nil)
-					fctx:declare(r, name)
-					table.insert(names, name)
-				end
-			end
-			if #names > 0 then
-				table.sort(names)
-				self:line(out, fctx, "local " .. table.concat(names, ", "))
-			end
-		end
+		self:prepareRepeat(s, fctx, out)
 		self:line(out, fctx, "repeat")
 		self:freshLoopRegs(s.body, fctx, s.condClose, s.s, s.m)
 		local condStr
@@ -17830,43 +17950,7 @@ function Printer:stmt(s, fctx, out, isLast)
 		self:line(out, fctx, "until " .. condStr)
 	elseif t == "fornum" then
 		self:hoist(s, fctx, out)
-		local header = self:expr(s.start, fctx, 0) .. ", " .. self:expr(s.limit, fctx, 0)
-		if not (s.step.t == "k" and s.step.kind == "number" and s.step.v == 1) then
-			header ..= ", " .. self:expr(s.step, fctx, 0)
-		end
-		-- v16k fix-f (review R5 sibling): Luau -O2 unrolls a numeric `for` whose start, limit and step fold into
-		-- numbers (Compiler.cpp tryCompileUnrolledFor: at most 25 iterations within a cost limit, loop variable never
-		-- written) and binds the loop variable as a number constant in every copy of the body: `math.abs(i)`,
-		-- `if i == 2 then 10 else 20` fold there. Iteration count and cost are not mirrored (unknown = may fold)
-		local fixf = Printer.fixf
-		local fixfUnroll = fixf.always -- review R6: the condition under which all three fold into numbers
-		for _, b in { s.start, s.limit, s.step } do
-			local c = fixf.number(fixf.fold(b, fctx))
-			fixfUnroll = c and fixfUnroll and fixf.all(fixfUnroll, c)
-		end
-		-- v12: per-iteration scope reset happens before the loop variable exists (regress R012)
-		self:freshLoopRegs(s.body, fctx, nil, s.s, s.m)
-		fctx:pushScope()
-		local name = fctx:debugName(s.reg, s.pc - 1, s.m)
-		if not name then
-			for _, cand in { "i", "j", "k", "l", "m", "n" } do
-				if not fctx:isTaken(cand) then
-					name = cand
-					break
-				end
-			end
-		end
-		name = fctx:uniqueName(name or "i")
-		local lv = fctx:declare(s.reg, name)
-		-- v16k fix-f v4: always a number at run time (FORNPREP checks), untyped for Luau (Printer:fixfResolve)
-		lv.fixfLoop = true
-		lv.dgIterator = s.start.t == "k" and s.start.v == 1 and s.limit.t == "k"
-			and s.limit.kind == "number" and s.limit.v <= 16 and s.step.t == "k" and s.step.v == 1
-		if fixfUnroll then
-			lv.fixfFolds = { N = fixfUnroll } -- v16k fix-f (review R5 sibling): a number constant per unrolled copy
-			lv.fixfNaN = false -- v16k fix-f v3.4: never a NaN inside the body (a NaN start never enters the loop)
-		end
-		self:line(out, fctx, "for " .. name .. " = " .. header .. " do")
+		self:beginNumericFor(s, fctx, out)
 		local carry = fctx.loopCarry -- v16k fix_close: see Printer:loopCarried
 		fctx.loopCarry = {}
 		fctx.loopRange = { s.s, s.m } -- v16k fix_scopes D2b (otherWeb)
@@ -17876,74 +17960,7 @@ function Printer:stmt(s, fctx, out, isLast)
 		self:line(out, fctx, "end")
 	elseif t == "forin" then
 		self:hoist(s, fctx, out)
-		local exprs = self:exprList(s.exprs, fctx)
-		-- v12: before the loop variables are declared (regress R012)
-		self:freshLoopRegs(s.body, fctx, nil, s.s, s.m)
-		fctx:pushScope()
-		local first = s.exprs[1]
-		local isPairs, isIpairs = false, s.prep == OP.FORGPREP_INEXT
-		local coll = first
-		if first and first.t == "call" and first.fn and first.fn.t == "global" then
-			if first.fn.name == "ipairs" then
-				isIpairs = true
-				coll = first.args[1]
-			elseif first.fn.name == "pairs" then
-				isPairs = true
-				coll = first.args[1]
-			end
-		elseif first and first.t == "global" and first.name == "next" then
-			isPairs = true
-			coll = s.exprs[2]
-		end
-		local valueName = singular(coll and inferName(coll, fctx))
-		if valueName then
-			valueName = lowerFirst(valueName)
-		end
-		local loopInsn = fctx.p.code[s.loopPc]
-		local names = {}
-		-- v15d: a loop variable the body assigns to (`for _, v in pairs(t) do v = nil end`) is not "unused":
-		-- naming it `_` / dropping it would print a misleading `_ = nil`
-		local writtenInBody = {}
-		local insns = fctx.p.insns or EMPTY_LIST
-		-- v16k perf: only the instructions with s.pc < pc < s.loopPc (pcs are integers; see Printer.insnsFrom)
-		for n = Printer.insnsFrom(insns, s.pc + 1), #insns do
-			local i = insns[n]
-			if i.pc >= s.loopPc then
-				break
-			end
-			if not i.dead then
-				for _, w in i.writes do
-					writtenInBody[w] = true
-				end
-			end
-		end
-		for n, r in s.regs do
-			local used = (loopInsn.defUses and loopInsn.defUses[r] and #loopInsn.defUses[r] > 0) or writtenInBody[r]
-			local name = fctx:debugName(r, s.pc - 1, s.m)
-			if not name then
-				if not used then
-					name = "_"
-				elseif n == 1 and (#s.regs > 1 or isPairs or isIpairs
-					or (#s.exprs == 1 and first and first.t ~= "call")) then
-					-- v15: the only variable of `for k in pairs(t)` / `for k in t` is the key
-					name = isIpairs and "i" or "k"
-				elseif n == 2 or #s.regs == 1 then
-					name = valueName or "v"
-				else
-					name = "v" .. n
-				end
-			end
-			name = fctx:uniqueName(name)
-			fctx:declare(r, name)
-			table.insert(names, name)
-		end
-		-- v15: trailing unused variables carry no information (`for k, _ in pairs(t)` -> `for k in pairs(t)`);
-		-- the iterator is still called the same way, only fewer results are kept
-		local shown = #names
-		while shown > 1 and names[shown] == "_" do
-			shown -= 1
-		end
-		self:line(out, fctx, "for " .. table.concat(names, ", ", 1, shown) .. " in " .. exprs .. " do")
+		self:beginGenericFor(s, fctx, out)
 		local carry = fctx.loopCarry -- v16k fix_close: see Printer:loopCarried
 		fctx.loopCarry = {}
 		fctx.loopRange = { s.s, s.m } -- v16k fix_scopes D2b (otherWeb)
