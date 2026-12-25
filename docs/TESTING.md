@@ -409,7 +409,8 @@ ci_dispatch.sh equiv.yml BRANCH -f coverage=true -f new=builds/LuauDecompiler_v1
 (suites, style, modules, about 300 seeds of each generator) with `ref` and
 `new`, in normal mode at all nine configs. It measures both outputs with the
 script's text metrics: state machines, copies, a parenthesized `({})` (not
-a call `f({})`), a `local a = b` copy followed by a field store, local functions and their calls, and the older
+a call `f({})`), a `local a = b` copy followed by a field store, named local functions (including
+`function f(` for a declared `local f`) and their calls, and the older
 symptoms. Each of 4 shards writes the program-configs whose metrics differ.
 The `readability-report` artifact ranks the metrics by the number of
 program-configs where `new` reads worse, with examples. It also lists inputs
@@ -421,6 +422,105 @@ repository paths; `fuzz` scales the generator seed counts in percent.
 ```sh
 ci_dispatch.sh equiv.yml BRANCH -f readability=true -f ref=builds/LuauDecompiler_v16j_verified.luau \
   -f new=builds/LuauDecompiler_v17_wip.luau -f fuzz=100
+```
+
+### Class-2 re-measure (`equiv.yml`, `class2=true`)
+
+`tests/class2_remeasure.py` compares de-inlining one function at a time.
+In a decompiled output, a function is a named local function: `local function
+f(`, `local f = function(`, or `f = function(` / `function f(` for an `f`
+declared by an earlier `local f` or `local f = nil`. Each definition is separate. Plain calls
+(`f(`, `f"..."` and `f{`) count against the visible definition, including
+recursive calls and calls from closures that precede a forward-declared
+function's definition. A local starts shadowing after its initializer
+(`local function` is recursive); `repeat` locals remain visible through the
+`until` condition. Parameter names shadow outer bindings, but type names
+and table field names do not. Source and output both count calls through
+simple aliases (`local b = f`, `c = b`) until reassignment. Storing a function
+in a table or passing it as an argument does not count as a call.
+
+- **Identity.** A function's identity is its source name when the output uses
+  one (debug names at g1/g2). At g0 a source name can also be inferred when
+  **exactly one** function in the same build's O2g1 output has the same
+  normalised body and that function has a source name. Otherwise the
+  normalised body is the identity (names, numbers and strings replaced).
+- **Matching.** Match called reference functions one-to-one by identity
+  first, then by body similarity (at least 0.8), preferring called candidates.
+  Two different source names never match. A reference function without a
+  source name can match a source-named candidate only on an identical
+  normalised body.
+- **Shortfall.** A function of v16j_verified has a shortfall when its match is
+  called less often (or it has no match). When v16j and the source have
+  the same number of definitions for a source name, cap each v16j definition
+  by the corresponding source definition's calls, in definition order.
+  Only when those counts differ (for example, O2 duplicated a helper) do
+  the v16j definitions share the total call budget for that source name.
+
+Extra calls to one function never offset calls lost by another. This is a
+readability comparison, not a behaviour oracle: on some listed rows
+de-inlining in v16j_verified changes behaviour.
+
+Row lists:
+
+- `tests/class2_O2_rows.tsv` lists the O2 program-configs where some function
+  has a shortfall in main's v17_wip (class 2, lost de-inlining), generated on
+  main 4c0350c (run 51786711217): 3,969 rows, 1,416 programs.
+- `tests/class2_O2_rows_ddd5deb.tsv` is the same list on main ddd5deb (run
+  51786713862): 3,859 rows, 1,366 programs. Readability run 51499210058 first
+  found class 2 on ddd5deb.
+- `class2_remeasure.py list` and `list-merge` regenerate a list. Each row
+  carries main's missing calls and the functions concerned.
+
+The mode measures both lists in one pass and writes a report for each.
+It runs v16j_verified at O2 only (g0, g1 and g2). The workflow ref's v17_wip
+(main) and the candidate run at all nine configs for attempt probing.
+Each listed row compares v16j with the candidate:
+
+- **recovered**: no function of v16j has a shortfall in the candidate;
+- **real gap**: some function has one; missing calls are the sum of the
+  shortfalls. A real gap at O2g0 is "g0 only" when its input has no real gap at
+  O2g1 or O2g2.
+- **other**: a compile error or a v16j or candidate decompile error.
+
+The same pass reports:
+
+- unlisted O2 program-configs where the candidate has a shortfall against v16j
+  (new rows), and decompile errors outside the list;
+- rows where main no longer gives the listed missing calls, including
+  main-only decompile errors. These errors do not discard the candidate
+  comparison or count as unlisted errors in the other report;
+- `decompileOnce` attempts. Main and the candidate also decompile every input
+  at all nine configs through a test-only probe that counts attempts and tags
+  the cause at every site that discards one.
+  - A BQ discard is the coverage check after lifting, or a printer
+    `retryOuter` from a site refusal or an out-of-scope outer binding.
+  - Other causes are recorded independently: runtime helper (`rtRef`),
+    constructor, tail guards, btTargetOnly, buOff, noRt and forced refusals.
+  - Builds without the probe anchors are reported as unknown.
+  - Rows show `attempts/BQ discards (other causes)`. The report lists, for
+    main and the candidate, the program-configs with each kind of discard.
+
+The candidate:
+
+- `new` is the candidate's branch name or full commit SHA in
+  this repository. It is resolved to one commit before the shards
+  start.
+- Its `builds/LuauDecompiler_v17_wip.luau` is measured.
+- The summary records whether that bundle equals this checkout's bundler run
+  on the candidate's `src/`.
+
+`class2-report` holds, per list:
+
+- the class tables per config and per corpus;
+- the top 20 real gaps as diffs;
+- per-row TSVs (`class2-rows.tsv`, `class2-rows_ddd5deb.tsv`).
+
+The reports themselves are `class2-report.md` and `class2-report_ddd5deb.md`.
+Each shard's artifact keeps the source and both texts of its top real gaps per
+list.
+
+```sh
+ci_dispatch.sh equiv.yml main -f class2=true -f new=CANDIDATE_BRANCH_OR_SHA
 ```
 
 ## Relative speed

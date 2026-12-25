@@ -14,6 +14,10 @@ on:
         description: Compare readability metrics of new against ref over the suites and generators (ref and new are repository paths; fuzz is a seed percentage; takes precedence over coverage, triage over both)
         type: boolean
         default: false
+      class2:
+        description: Re-measure the class-2 O2 rows (tests/class2_O2_rows*.tsv) on the candidate bundle at new, a branch name or full commit SHA in this repository, resolved once for all shards (ref, tests and fuzz are not used)
+        type: boolean
+        default: false
       ref:
         description: Reference build (PATH or REF:PATH; PATH only for readability)
         type: string
@@ -63,7 +67,7 @@ env:
 
 jobs:
   coverage:
-    if: inputs.coverage && !inputs.triage && !inputs.readability
+    if: inputs.coverage && !inputs.triage && !inputs.readability && !inputs.class2
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -106,7 +110,7 @@ jobs:
 
   coverage-report:
     needs: coverage
-    if: always() && inputs.coverage && !inputs.triage && !inputs.readability && needs.coverage.result != 'skipped'
+    if: always() && inputs.coverage && !inputs.triage && !inputs.readability && !inputs.class2 && needs.coverage.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -149,7 +153,7 @@ jobs:
           retention-days: 30
 
   readability:
-    if: inputs.readability && !inputs.triage
+    if: inputs.readability && !inputs.triage && !inputs.class2
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -193,7 +197,7 @@ jobs:
 
   readability-report:
     needs: readability
-    if: always() && inputs.readability && !inputs.triage && needs.readability.result != 'skipped'
+    if: always() && inputs.readability && !inputs.triage && !inputs.class2 && needs.readability.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -238,8 +242,159 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  class2-resolve:
+    if: inputs.class2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Validate class-2 inputs and resolve the candidate commit once for all shards
+        id: resolve
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          OTHER: ${{ inputs.triage || inputs.coverage || inputs.readability }}
+        run: |
+          export LC_ALL=C
+          if [[ "$OTHER" == true ]]; then
+            echo "::error::class2 cannot be combined with triage, coverage or readability"
+            exit 1
+          fi
+          if [[ "$NEW" =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$NEW
+          elif [[ "$NEW" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$NEW" != *.luau ]] \
+              && git check-ref-format --branch "$NEW" >/dev/null 2>&1; then
+            sha=$(git ls-remote "https://github.com/${REPO}.git" "refs/heads/$NEW" | cut -c1-40)
+          else
+            echo "::error::class2 requires new to be a branch name or a full commit SHA"
+            exit 1
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::branch not found on ${REPO}"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Candidate commit: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+
+  class2:
+    needs: class2-resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHA: ${{ needs.class2-resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Fetch the candidate bundle and check it against a rebuild of its src
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch -q --no-tags --depth=1 "https://github.com/${REPO}.git" "$SHA"
+          [[ $(git rev-parse FETCH_HEAD) == "$SHA" ]]
+          git show "$SHA:builds/LuauDecompiler_v17_wip.luau" > candidate.luau
+          mkdir candidate-tree && git archive "$SHA" src | tar -x -C candidate-tree
+          # This checkout's bundler compiles the candidate's sources; no candidate code runs here.
+          python bundle/bundle.py --src candidate-tree/src --out "$PWD/rebuilt.luau" --report "$PWD/rebuilt.map.json" \
+            --quiet > /dev/null
+          bundle=$(sha256sum < candidate.luau | cut -c1-64)
+          rebuilt=$(sha256sum < rebuilt.luau | cut -c1-64)
+          same=$([[ "$bundle" == "$rebuilt" ]] && echo yes || echo NO)
+          echo "Candidate $SHA; bundle SHA-256 $bundle; bundle == rebuild of src: $same" | tee candidate.txt
+          if [[ "$same" != yes ]]; then
+            echo "::warning::The candidate's committed bundle differs from a rebuild of its src; the committed bundle is measured"
+          fi
+      - name: Decompile every input with v16j, main and the candidate
+        shell: bash
+        env:
+          K: ${{ matrix.shard }}
+        run: |
+          cd tests
+          python -u class2_remeasure.py measure ../builds/LuauDecompiler_v16j_verified.luau \
+            ../builds/LuauDecompiler_v17_wip.luau ../candidate.luau --rows class2_O2_rows.tsv class2_O2_rows_ddd5deb.tsv \
+            --shard "$K/4" --out "../class2-$K.json" --texts "../class2-$K-texts" | tee "../class2-$K.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: class2-${{ matrix.shard }}
+          path: |
+            class2-${{ matrix.shard }}.*
+            class2-${{ matrix.shard }}-texts/
+            candidate.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  class2-report:
+    needs: [class2-resolve, class2]
+    if: always() && inputs.class2 && needs.class2-resolve.result == 'success' && needs.class2.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: class2-*
+          path: shards
+      - name: Classify rows and write the report
+        shell: bash
+        env:
+          STATUS: ${{ needs.class2.result }}
+        run: |
+          shopt -s nullglob
+          lines=(shards/class2-*/candidate.txt)
+          (( ${#lines[@]} )) || { echo "::error::no shard uploaded its candidate line"; exit 1; }
+          if [[ $(sort -u "${lines[@]}" | wc -l) != 1 ]]; then
+            echo "::error::shards measured different candidate bundles"
+            exit 1
+          fi
+          candidate=$(head -n 1 "${lines[0]}")
+          json=()
+          for f in shards/class2-*/class2-?.json; do json+=("../$f"); done
+          (( ${#json[@]} )) || { echo "::error::no shard uploaded results"; exit 1; }
+          (( ${#json[@]} == 4 )) || echo "::warning::${#json[@]} of 4 shards uploaded results"
+          cd tests
+          for list in class2_O2_rows class2_O2_rows_ddd5deb; do
+            tag=${list#class2_O2_rows}
+            python class2_remeasure.py report "${json[@]}" --rows "$list.tsv" --candidate "$candidate" \
+              --out "../class2-report$tag.md" --tsv "../class2-rows$tag.tsv"
+          done
+          cd ..
+          { sed -n '1,/^## By config/p' class2-report.md | sed '$d'; echo; echo "## ddd5deb list"; echo
+            sed -n '3,/^| Class | Reason/p' class2-report_ddd5deb.md | sed '$d'; } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$STATUS" == success && ${#json[@]} == 4 ]]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: class2-report
+          path: |
+            class2-report*.md
+            class2-rows*.tsv
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   triage:
-    if: inputs.triage
+    if: inputs.triage && !inputs.class2
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -283,7 +438,7 @@ jobs:
           retention-days: 7
 
   plan:
-    if: ${{ !inputs.triage && !inputs.coverage && !inputs.readability }}
+    if: ${{ !inputs.triage && !inputs.coverage && !inputs.readability && !inputs.class2 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

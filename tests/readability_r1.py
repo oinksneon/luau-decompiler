@@ -13,9 +13,10 @@ Per metric: programs affected (program x config) and total occurrences.
   continue_surplus       more `continue` than the source has
   paren_empty_table      `({})` as a parenthesized expression (not a call `f({})`); strings and comments ignored
   copy_field_store       `local a = b` used only by the next line's field or index store `a.k = ...`
-  local_functions        `local function NAME` definitions (more is better: functions restored by de-inlining)
-  local_function_calls   plain calls `name(` to those names (more is better: calls restored instead of printed
-                         inline); definitions, `obj.name(` and `obj:name(` are not counted
+  local_functions        named local function definitions: `local function NAME`, and `function NAME(` for a NAME
+                         declared by an earlier `local NAME` (more is better: functions restored by de-inlining)
+  local_function_calls   plain calls `name(`, `name"..."`, `name{` to those names (more is better: calls restored
+                         instead of printed inline); definitions, `obj.name(` and `obj:name(` are not counted
   lines                  total output lines (smaller is not always better; reported for context)
 
 Comparison over the suites and generators (one CI job per shard, normal mode, all nine configs):
@@ -32,7 +33,11 @@ WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 SELF = re.compile(r"^\s*(?:local\s+)?([A-Za-z_]\w*) = \1\s*$")
 COPY = re.compile(r"^\s*local ([A-Za-z_]\w*) = ([A-Za-z_]\w*)\s*$")
 NOTE = "emitted as a state machine"
-LOCAL_FN = re.compile(r"^\s*local function ([A-Za-z_]\w*)", re.M)
+LOCAL_FN = re.compile(r"\blocal[ \t]+function[ \t]+([A-Za-z_]\w*)[ \t]*\(")
+# `function NAME(` as a statement (not `local function`, `function a.b(` or `function a:b(`)
+STATEMENT_FN = re.compile(r"(?<![\w.:])(?<!local )function[ \t]+([A-Za-z_]\w*)[ \t]*\(")
+# `local a, b` without a value: a forward declaration
+DECLARED = re.compile(r"\blocal[ \t]+([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)[ \t]*(?=;|$)", re.M)
 # `(` that opens a parenthesized expression, not a call: not after a name, `)`, `]`, `}` or a string end.
 PAREN_EMPTY = re.compile(r"(?<![\w)\]}\"'`])\(\{\}\)")
 STRINGS = re.compile(r"--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`",
@@ -42,6 +47,22 @@ STRINGS = re.compile(r"--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|\"(?:\\.|[
 def strip_strings(text):
     """Replace comments and string literals (contents included) with `""` so metrics see only code."""
     return STRINGS.sub(lambda mm: "" if mm.group(0).startswith("--") else '""', text)
+
+
+def declared_locals(code):
+    """Names declared by a `local` statement without a value (`local f` before `function f(`)."""
+    return {name.strip() for m in DECLARED.finditer(code) for name in m[1].split(",")} - {"function"}
+
+
+def named_functions(code):
+    """Counter of named local function definitions in code without strings and comments."""
+    declared = declared_locals(code)
+    return collections.Counter(LOCAL_FN.findall(code) + [n for n in STATEMENT_FN.findall(code) if n in declared])
+
+
+def calls_to(code, name):
+    """Plain calls `name(`, `name""` or `name{` (strings already stripped); not `obj.name(` or `function name(`."""
+    return len(re.findall(rf"(?<![.:\w])(?<!function ){re.escape(name)}[ \t]*[(\"{{]", code))
 
 
 def measure(src, text):
@@ -60,10 +81,9 @@ def measure(src, text):
     code = strip_strings(text)
     m["paren_empty_table"] = len(PAREN_EMPTY.findall(code))
     m["copy_field_store"] = sum(1 for i in range(len(lines) - 1) if copy_then_store(lines, i))
-    defs = collections.Counter(LOCAL_FN.findall(code))
+    defs = named_functions(code)
     m["local_functions"] = sum(defs.values())
-    # Plain calls `name(`; definitions (`function name(`) and `obj.name(` / `obj:name(` are not matched.
-    m["local_function_calls"] = sum(len(re.findall(rf"(?<![.:\w])(?<!function ){n}\s*\(", code)) for n in defs)
+    m["local_function_calls"] = sum(calls_to(code, n) for n in defs)
     m["lines"] = len(lines)
     return m
 

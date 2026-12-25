@@ -23,8 +23,10 @@ import fuzz_r8
 import fuzz_r8b
 import harness_r3 as H
 import hunt_r1
+import readability_r1
 import scale_r3
 from check_robust_lanes import check_shard
+from class2_remeasure import classify, cmd_measure, cmd_report, functions, gap_diff, source_functions
 from hunt_r1 import collect, partition
 from reduce_ci import optional_seed, oracle, reduce_case, repo_file, source_for
 from robust_inputs import expected_inputs, lane_flips
@@ -541,6 +543,224 @@ class WorkflowTools(unittest.TestCase):
         with self.assertRaises(ValueError):
             reduce_case(src, status, "recompile")
         self.assertTrue(source_for("", "", "fuzz_r1", 0))
+
+    def test_class2_classify(self):
+        src = ("local function mirror(v)\n\treturn v * 2 + 1\nend\nlocal function twice(v)\n\treturn v + v\nend\n"
+               "print(mirror(1), mirror(2), twice(3))\n")
+        ref = ("local function mirror(arg1)\n\treturn arg1 * 2 + 1\nend\nlocal function twice(arg1)\n\treturn arg1 + arg1\n"
+               "end\nprint(mirror(1), mirror(2), twice(3))\n")
+        inline = "local function twice(arg1)\n\treturn arg1 + arg1\nend\nprint(3, 5, twice(3))\n"
+        self.assertEqual(classify(src, ref, ref)[0], "recovered")
+        self.assertEqual(classify(src, ref, inline)[:4],
+                         ("real gap", "fewer calls to a function, some printed inline only", 2, ["mirror"]))
+        # Extra calls to one function never offset the calls another one lost.
+        offset = ref.replace("print(mirror(1), mirror(2), twice(3))", "print(3, mirror(2), twice(3), twice(twice(1)))")
+        self.assertEqual(classify(src, ref, offset)[:3], ("real gap", "fewer calls to a function", 1))
+        # `function f(` defines a local declared earlier by `local f`; it is matched to `local function f` by name.
+        declared = ref.replace("local function mirror(arg1)", "local mirror\nfunction mirror(arg1)")
+        self.assertEqual(classify(src, declared, ref)[0], "recovered")
+        self.assertEqual(classify(src, declared, inline)[2], 2)
+        self.assertEqual(readability_r1.measure(src, declared)["local_function_calls"], 3)
+        # At g0 the names are generated: functions are matched by their normalised bodies.
+        g0_ref = ref.replace("mirror", "fn1").replace("twice", "fn2")
+        g0_cand = ref.replace("mirror", "fn7").replace("twice", "fn3").replace("print(fn7(1), ", "print(3, ")
+        self.assertEqual(classify(src, g0_ref, g0_cand)[:3], ("real gap", "fewer calls to a function", 1))
+        # REF calls beyond the source's own calls are not counted as missing.
+        self.assertEqual(classify(src.replace("mirror(2)", "2"), ref, ref.replace("mirror(2)", "5"))[0], "recovered")
+
+    def test_class2_source_identities(self):
+        h6 = "local function h6(x) return x * 2 + 1 end\nprint(h6(1))\n"
+        h7 = h6.replace("h6", "h7")
+        self.assertEqual(classify(h6 + h7, h6, h7)[2:], (1, ["h6"]))
+        anon = h6.replace("h6", "fn1")
+        self.assertEqual(classify(h7, anon, h7.replace("+", "-"))[2:], (1, ["fn1"]))
+        self.assertEqual(classify(h7, anon, h7.replace("x", "y"))[0], "recovered")
+        # A unique g1 body identifies the g0 function; duplicate g1 bodies are ambiguous.
+        self.assertEqual(classify(h6 + h7, anon, h7, (h6, h7))[2:], (1, ["fn1"]))
+        self.assertEqual(classify(h6 + h7, anon, h7, (h6 + h7, h7))[0], "recovered")
+
+    def test_class2_called_twins_take_priority(self):
+        unused = "local function fn1(x) return x * 2 + 1 end\n"
+        called = unused.replace("fn1", "fn2") + "print(fn2(1))\n"
+        for cand in (called, called.replace("+", "-")):
+            with self.subTest(cand=cand):
+                self.assertEqual(classify("", unused + called, cand)[0], "recovered")
+                twin = cand.splitlines()[0].replace("fn2", "fn3") + "\n"
+                self.assertEqual(classify("", called, twin + cand)[0], "recovered")
+
+    def test_class2_duplicate_definition_budgets(self):
+        inc = "local function inc(k)\n\tif k <= 0 then return 1 end\n\treturn inc(k - 1)\nend\nprint(inc(1))\n"
+        twice = inc + inc
+        self.assertEqual([f.calls for f in functions(twice)], [2, 2])
+        self.assertEqual(source_functions(twice), {"inc": [2, 2]})
+        self.assertEqual(classify(twice, twice, inc)[2:], (2, ["inc"]))
+        self.assertEqual(classify(inc, twice, inc)[0], "recovered")
+        self.assertEqual(classify(inc, twice, "")[2], 2)
+        self.assertEqual(classify(twice, twice, inc + inc.replace("inc", "fn4"))[0], "recovered")
+        h = "local function h() return 1 end\n"
+        src = (h + "h()\n") * 2
+        ref = h + "h() h() h()\n" + h + "h()\n"
+        self.assertEqual(classify(src, ref, ref.removesuffix("h()\n"))[2:], (1, ["h"]))
+        self.assertEqual(classify(h + h + "h()\n", ref, "")[2:], (1, ["h"]))
+
+    def test_class2_varargs_and_operators(self):
+        text = ("local function P(t, flag) return t end\nlocal a, b = ...\nP(b, false)\n"
+                "local a, b = ...\nlocal function nextCall() return P(a, true) end\nnextCall()")
+        self.assertEqual(source_functions(text), {"P": [2], "nextCall": [1]})
+        assigned = "local f\nlocal a, b = ...\nf = function() return b end\nf()"
+        self.assertEqual(source_functions(assigned), {"f": [1]})
+        ops = ("local function f(cb: (number) -> number, ...)\n"
+               "local x = ...; x += 1; x -= 1; x *= 2; x /= 2; x //= 2; x %= 2; x ^= 2\n"
+               "local s = ''; s ..= 'x'; return x ~= 1 and x <= 2 and x >= cb(x // 2) :: number end")
+        body = functions(ops)[0].body
+        for op in ("...", "~=", "<=", ">=", "+=", "-=", "*=", "/=", "//=", "%=", "^=", "..=", "//", "::", "->"):
+            self.assertIn(op, body)
+
+    def test_class2_scopes_and_forward_declarations(self):
+        text = ("local function f(x) return x end\nif ok then\n\tlocal function f(x) return x + 1 end\n"
+                "\tf(1)\nelseif other then\n\tlocal f = other\n\tf(2)\nelse\n\tf(3)\nend\n"
+                "do\n\tlocal f\n\tfunction f(x)\n\t\treturn f(x - 1)\n\tend\n\tf(4)\nend\n"
+                "f(5)\nlocal f = other\nf(6)\n")
+        self.assertEqual([f.calls for f in functions(text)], [2, 1, 2])
+        self.assertEqual(classify(text, text, text.replace("f(1)", "2"))[2:], (1, ["f"]))
+        self.assertEqual(source_functions("local f; f = function(x) return x end; f(1)"), {"f": [1]})
+        self.assertEqual(source_functions("local f; function f(x) return x end; f(1)"), {"f": [1]})
+        self.assertEqual(source_functions("local f; do f = function() end end; f()"), {"f": [1]})
+        self.assertEqual(source_functions("do local f end; function f() end; f()"), {})
+        loop = "local function f() end\nfor f = 1, 3 do f() end\nfor _, f in pairs(t) do f() end\nf()"
+        self.assertEqual(source_functions(loop), {"f": [1]})
+
+    def test_class2_forward_calls_and_mutual_recursion(self):
+        for decl, definition in (("local helper", "function helper()"), ("local helper = nil", "helper = function()")):
+            with self.subTest(decl=decl):
+                ref = f"{decl}; local function run() return helper() end; {definition} return 1 end; run()"
+                cand = ref.replace("return helper()", "return 1")
+                self.assertEqual(source_functions(ref), {"run": [1], "helper": [1]})
+                self.assertEqual(classify(ref, ref, cand)[2:], (1, ["helper"]))
+                alias = ref.replace("return helper()", "local b = helper; return b()")
+                self.assertEqual(source_functions(alias)["helper"], [1])
+        mutual = "local a, b; function a() b() end; function b() a() end"
+        self.assertEqual(source_functions(mutual), {"a": [1], "b": [1]})
+        self.assertEqual(source_functions("local f; f(); f = print; function f() end; f()"), {"f": [1]})
+        self.assertEqual(source_functions("local f; f(); function f() end; f = function() end; f(); f()"),
+                         {"f": [1, 2]})
+
+    def test_class2_repeat_bindings_cover_condition_only(self):
+        for cond in ("f()", "helper()", "(helper() and\n f())"):
+            with self.subTest(cond=cond):
+                src = ("local function f() return false end\nrepeat\n\tlocal function f() return true end\n"
+                       f"\tlocal helper = f\nuntil {cond}\nf()\nhelper()")
+                self.assertEqual(source_functions(src), {"f": [1, cond.count("()")]})
+
+    def test_class2_typed_parameters(self):
+        src = ("local function x() end\nlocal function number() end\n"
+               "local function applyOnce(fn: (number) -> number, x: number): number\n"
+               "\tx()\n\treturn number()\nend")
+        self.assertEqual(source_functions(src), {"x": [0], "number": [1], "applyOnce": [0]})
+
+    def test_class2_type_boundaries(self):
+        for alias in ("type L = Array<number>", "export type L<T> = { [string]: Array<T> }"):
+            self.assertEqual(source_functions(alias + "\nlocal cb = function() end\ncb()"), {"cb": [1]})
+        src = "local f\nlocal t = x :: Foo<T>\nf = function() end\nf()"
+        self.assertEqual(source_functions(src), {"f": [1]})
+        fn = "local function f() end\n"
+        self.assertEqual(source_functions(fn + "local y = x :: Foo<T>\nlocal y = f\ny()"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "local f = x :: Foo<T>\nf()"), {"f": [0]})
+        self.assertEqual(source_functions(fn + "repeat local function f() return true end until x :: Foo<T>\nf()"),
+                         {"f": [1, 0]})
+
+    def test_class2_typed_locals(self):
+        fn = "local function f() end\n"
+        self.assertEqual(source_functions(fn + "local g: Fn = f; g()"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "local f: number = f(1); f()"), {"f": [1]})
+        self.assertEqual(source_functions("local f: any = function() end; f()"), {"f": [1]})
+        typed = "local g: (number, string) -> Map<K, V>?, t: {[string]: Foo<T>} = f, {}; g()"
+        self.assertEqual(source_functions(fn + typed), {"f": [1]})
+
+    def test_class2_recursive_reassignment(self):
+        assign = "f = function(n) if n > 0 then f(n - 1) end end\nf(2)"
+        self.assertEqual(source_functions("local f = print\n" + assign), {"f": [2]})
+        self.assertEqual(source_functions("local function f() end\n" + assign), {"f": [0, 2]})
+        arms = "local f\nif x then f = function() f() end else f = function() f() end end\nf()"
+        self.assertEqual(source_functions(arms), {"f": [1, 2]})
+        for decl in ("local f", "local f: Fn"):
+            src = f"local function f() end\n{decl} = function() return f() end"
+            self.assertEqual(source_functions(src), {"f": [1, 0]})
+
+    def test_class2_table_fields_and_assignment_boundaries(self):
+        fn = "local function f() return 1 end\n"
+        for value in ("function() end", "g"):
+            self.assertEqual(source_functions(fn + "local t = { a = 1; f = " + value + " }\nf()"), {"f": [1]})
+        nested = fn + "local t = { a = 1; f = function() local g = f return g() end }\nf()"
+        self.assertEqual(source_functions(nested), {"f": [2]})
+        self.assertEqual(source_functions(fn + "local helper = f return helper(1)"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "b = f b(1)"), {"f": [1]})
+        for suffix in ("+ 1", "and g", ":: any", ".field", "[1]", "// 2"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(source_functions(fn + f"local b = f\n{suffix}\nb(1)"), {"f": [0]})
+
+    def test_class2_simultaneous_bindings(self):
+        fn = "local function f() return 1 end\n"
+        self.assertEqual(source_functions(fn + "local f = f(1)\nf()"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "local f, b = f(), 1\nf()"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "local a, f = 1, f()\nf()"), {"f": [1]})
+        self.assertEqual(source_functions(fn + "local g = f; local x = f; g, x = print, 1; g(); x()"), {"f": [0]})
+        for targets in ("g, t.x", "g, t[key]", "t.x, g", "t.a[b].c, g"):
+            with self.subTest(targets=targets):
+                self.assertEqual(source_functions(fn + f"local g = f; {targets} = print, 1; g()"), {"f": [0]})
+        self.assertEqual(source_functions(fn + "local g = f; g, t[g()] = print, 1; g()"), {"f": [1]})
+
+    def test_class2_alias_calls(self):
+        fn = "local function self(v) return {v, v + 1} end\n"
+        alias = fn + "local helper = self\nfunction obj:Get(y)\n\treturn helper(y)\nend\n"
+        direct = fn + "self(1)\n"
+        self.assertEqual(source_functions(alias), {"self": [1]})
+        self.assertEqual(classify(alias, direct, "")[2:], (1, ["self"]))
+        self.assertEqual(classify(direct, alias, "")[2:], (1, ["self"]))
+        self.assertEqual(classify(alias, direct, alias)[0], "recovered")
+        self.assertIn("-\treturn helper(y)", gap_diff(alias, alias.replace("helper(y)", "{y, y + 1}")))
+        chain = fn + ("local b; b = self; local c = b\nb = other\nb(1)\n"
+                      "do local c = other; c(2) end\nc(3)\nc = self.x\nc(4)\n")
+        self.assertEqual(source_functions(chain), {"self": [1]})
+        self.assertEqual(source_functions(fn + "local b = self(1)\nb(2)\nlocal c = self.x\nc(3)"), {"self": [1]})
+        value = fn + "local t = {self}\nconsume(self)\n"
+        self.assertEqual(source_functions(value), {"self": [0]})
+        self.assertEqual(classify(value, direct, "")[0], "recovered")
+
+    def test_class2_main_error_does_not_hide_unlisted_gap(self):
+        src = "local function f() return 1 end\nprint(f())"
+        cases = [("suite", "a", src, ["normal"], [])]
+        with (TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(StringIO()),
+              patch("coverage_r1.corpora", return_value=cases), patch.object(H, "CONFIGS", [(2, 1)]),
+              patch.object(H, "compile_src", return_value=b"bc"), patch.object(H, "Decompiler") as ref,
+              patch("class2_remeasure.counted", side_effect=[Mock(return_value=(False, "error", None)),
+                                                            Mock(return_value=(True, "print(1)", None))])):
+            ref.return_value.decompile.return_value = (True, src, 0)
+            Path("a.tsv").write_text("header\n")
+            Path("b.tsv").write_text("header\nsuite\ta\tO2g1\t1\n")
+            cmd_measure(["ref", "main", "cand", "--rows", "a.tsv", "b.tsv", "--out", "data.json"])
+            for label in ("a", "b"):
+                cmd_report(["data.json", "--rows", f"{label}.tsv", "--out", f"{label}.md", "--tsv", "rows.tsv"])
+            self.assertIn("1 program-configs, 1 programs, of 1 measured. Unlisted decompile errors: 0.",
+                          Path("a.md").read_text())
+            self.assertIn("1 with a MAIN-only decompile error", Path("b.md").read_text())
+            self.assertIn("MAIN reproduces the listed missing calls in 0 of 1", Path("b.md").read_text())
+            self.assertIn("\treal gap\t", Path("rows.tsv").read_text())
+
+    def test_class2_report_per_list_and_unknown_probes(self):
+        with TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(StringIO()):
+            Path("list.tsv").write_text("header\nsuite\ta\tO2g1\t1\n")
+            hit = [2, 1, "", 0]
+            rows = [["suite", name, "O2g1", "real gap", "fewer calls", 1, ["f"], main, None, hit]
+                    for name, main in (("a", 1), ("b", 1), ("c", None))]
+            shard = {"rows": rows, "stats": {}, "seen": [r[:3] for r in rows[:2]], "details": [],
+                     "attempts": {"O2g1 main unknown": 3}, "retries": [["suite", "a", "O2g1", None, hit]]}
+            Path("data.json").write_text(json.dumps(shard))
+            cmd_report(["data.json", "--rows", "list.tsv", "--out", "report.md", "--tsv", "rows.tsv"])
+            report = Path("report.md").read_text()
+            self.assertIn("2 program-configs, 2 programs, of 2 measured", report)
+            self.assertIn("0 where main has none, 1 where main is unknown", report)
+            self.assertIn("main 0 known (3 unknown)", report)
 
 
 class RobustLaneVerdict(unittest.TestCase):
