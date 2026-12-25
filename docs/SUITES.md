@@ -52,6 +52,7 @@ Three DH and two DL cases moved after k71–75 triage (pre-migration run 5069088
 One CR case moved with the #152 fix, alongside a new regression case.
 Seven moved after the wide register-window comparison (pre-migration run 50680896945).
 The RD11 inlined early return moved after the #58 diagnostic (pre-migration run 50684798026).
+DX_R5B_NEW9 moved with the single-use inlined debug local change for #51.
 The 32b99c7 refresh (pre-migration run 50690835061)
 moved 38 cases from closed issues. Twelve names have a `_LEDGER` suffix
 to distinguish them from existing focused regressions.

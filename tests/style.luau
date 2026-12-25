@@ -749,6 +749,28 @@ local function sum(t, init)
 end
 print(sum({1, 2, 3}), sum({4}, 10))
 
+--== DX_written_numeric_index_keeps_body_locals
+--@ configs: O1g2 O2g2
+--@ present: local scaled
+local function run(n)
+	for i = 1, n do
+		i += 1
+		local scaled = i * 10
+		local shifted = scaled + 1
+		print(shifted)
+	end
+end
+run(3)
+
+--== DX_single_generic_index_keeps_body_locals
+--@ configs: O0g2 O1g2 O2g2
+--@ present: local scaled
+for k in {1, 2, 3, 4} do
+	local scaled = k * 10
+	local shifted = scaled + 1
+	print(shifted)
+end
+
 --== S011_SN031_swap_temporaries_then_named_locals_g2
 -- (names2, nm3 on BASE_v16j0) the two field reads of `t[i], t[j] = t[j], t[i]` stay temporaries since R057 (Lifter:emit
 -- writes them out before the stores) and were given the store's pc instead of their own: initDebugName (nm3) then

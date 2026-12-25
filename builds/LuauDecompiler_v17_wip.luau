@@ -8979,8 +8979,11 @@ local function inlinedLocvar(p, lv)
 			if t and i.pc <= pc and pc <= t then
 				covered[i.a] = true
 				covered[i.a + 1] = true
+				-- A numeric loop keeps its hidden index here when the body writes the visible variable.
+				covered[i.a + 2] = true
+				-- Generic loops reserve two result slots even when only the key has a debug local.
 				if i.op ~= OP.FORNPREP then
-					covered[i.a + 2] = true
+					covered[i.a + 4] = true
 				end
 			end
 		end
@@ -8994,6 +8997,29 @@ local function inlinedLocvar(p, lv)
 		cache[lv] = v
 	end
 	return v
+end
+-- DX (#51): relax only the debug-local veto when every match in isLocalDef belongs to an inlined body.
+-- Table constructors and pseudo readers keep their bindings; the no-debug self-update guard is unchanged.
+local function inlinedOnlyLocalDef(p, defPc, r, firstUse)
+	if not p.locvars then
+		return false
+	end
+	local rec = locvarsOf(p, r, true)
+	local lvs = rec.lvs
+	local found = false
+	for n = rec.from(defPc + 1), #lvs do
+		local lv = lvs[n]
+		if lv.startpc > firstUse then
+			break
+		end
+		if lv.endpc > firstUse then
+			if not inlinedLocvar(p, lv) then
+				return false
+			end
+			found = true
+		end
+	end
+	return found
 end
 -- v16j: a write to r at pc assigns a debug local of the source (live there, not part of an inlined body)
 local function assignsLocal(p, r, pc)
@@ -9540,7 +9566,9 @@ local findOrderViolationsShared local function buildBlocks(chunk, p, knownLeader
 		if not ud or #ud ~= 1 or ud[1] ~= i.pc then
 			return false
 		end
-		if isLocalDef(p, i.pc, r, u) then
+		-- Keep named table arguments separate when successive calls reuse a register (SN030).
+		if isLocalDef(p, i.pc, r, u) and (ui.pseudo or i.op == OP.NEWTABLE or i.op == OP.DUPTABLE
+			or not inlinedOnlyLocalDef(p, i.pc, r, u)) then
 			-- O2g2 names an inlined parameter even when its only use is returning
 			-- it straight into a constructor item (sometimes through a MOVE).
 			if i.op ~= OP.GETUPVAL or u ~= i.pc + i.size then
