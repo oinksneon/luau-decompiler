@@ -284,6 +284,151 @@ local function treeSize(e, limit)
 	return nodes
 end
 
+local function regionReadFirst(p, M, w)
+	local F = p.regionFlow
+	if F and F.live then
+		return liveAt(p, M, w) -- already built for this call: a lookup
+	end
+	local found = flowSearch(p, M, function(i)
+		local reads, writes = readsWrites(i)
+		for _, x in reads do
+			if x == w then
+				return true
+			end
+		end
+		for _, x in writes do
+			if x == w then
+				return false
+			end
+		end
+		return nil
+	end, 256)
+	if found == nil then
+		return liveAt(p, M, w) -- long or unusual paths: the liveness sets of this collapseValueRegions call
+	end
+	return found
+end
+
+local function regionCommit(p, j, f, M, T, written, preAssigned, tree)
+	local reads, seen = {}, {}
+	local capRefs, capVals = nil, nil
+	local function collect(e)
+		if type(e) ~= "table" then
+			return
+		end
+		if e.t == "regref" then
+			if not seen[e.r] then
+				seen[e.r] = true
+				table.insert(reads, e.r)
+			end
+			return
+		end
+		-- v16i: a closure created inside the region captures registers: that is a read (like CAPTURE), and a
+		-- by-reference capture makes the register visible to the closure from here on (regress R056)
+		if e.t == "closure" then
+			for _, c in e.caps do
+				if c.kind == "reg" then
+					if not seen[c.r] then
+						seen[c.r] = true
+						table.insert(reads, c.r)
+					end
+					if c.ref then
+						capRefs = capRefs or {}
+						capRefs[c.r] = true
+					else
+						capVals = capVals or {}
+						capVals[c.r] = true
+					end
+				end
+			end
+		end
+		for _, v in e do
+			if type(v) == "table" then
+				collect(v)
+			end
+		end
+	end
+	collect(tree)
+	-- v16k deinline2: a captured definition needs a binding, not a value consumed inside this expression.
+	for r in written do
+		if (capRefs and capRefs[r]) or (capVals and capVals[r]) then
+			return false
+		end
+	end
+	local pc2 = f
+	while pc2 < M do
+		local i = p.code[pc2]
+		i.dead = true
+		pc2 += i.size
+	end
+	p.code[j.pc] = { op = -1, pseudo = true, pc = j.pc, size = M - j.pc, target = T, tree = tree, reads = reads,
+		capRefs = capRefs, capVals = capVals, a = T, b = 0, c = 0, d = 0, e = 0, preAssigned = preAssigned }
+	return true
+end
+
+local function regionFinish(p, j, f, M, T, written, unsure, preAssigned, sharedCell, liveTarget, tree)
+	if containsNode(tree, MARK) then
+		return false
+	end
+	do
+		local span0 = 0
+		local q0 = j.pc
+		while q0 < M do
+			span0 += 1
+			q0 += p.code[q0].size
+		end
+		local limit0 = span0 * 8 + 40
+		if treeSize(tree, limit0 + 1) > limit0 then
+			return false
+		end
+	end
+	tree = simplify(tree, false)
+	-- v16j dispatch: a copy of a ref-captured local read late next to code that can change it (regress RD008)
+	if lateCopyHazard(p, tree) then
+		return false
+	end
+	-- v16j merge: the live-target refusal (names) comes after the dispatch check: a region refused for correctness
+	-- anyway does not mark p.liveRegionRefused (which only re-runs the analysis, where it would be refused again)
+	if liveTarget then
+		local function keepsOld(e)
+			if e.t == "regref" then
+				return e.r == T
+			elseif e.t == "ife" then
+				return keepsOld(e.a) or keepsOld(e.b)
+			elseif e.t == "bin" and (e.op == "and" or e.op == "or") then
+				return keepsOld(e.l) or keepsOld(e.r)
+			end
+			return false
+		end
+		if not keepsOld(tree) then
+			p.liveRegionRefused = true
+			return false
+		end
+	end
+	-- reject trees that blew up through duplication (statements are better then)
+	local span = 0
+	local q = j.pc
+	while q < M do
+		span += 1
+		q += p.code[q].size
+	end
+	if treeSize(tree, span * 3 + 13) > span * 3 + 12 then
+		return false
+	end
+	-- v16k fix_k: region lifting folds every write above T into the read that consumes it (canInline is always true
+	-- in region mode): the store itself disappears, so such a register must be a dead temporary at M. Not when a
+	-- closure shares its cell (`if c then y = 5; x = y + 1 else x = 2 end` with y captured by reference: bug K
+	-- family), nor when some path from M reads it before writing it (AD: the "temporaries above T" scan stops at
+	-- the end of M's block and after 64 instructions, so `... end; if d then return x, y end` was missed): search
+	-- every path. Checked last, for regions that are otherwise accepted
+	for w in written do
+		if w ~= T and (sharedCell(w) or (unsure[w] and regionReadFirst(p, M, w))) then
+			return false
+		end
+	end
+	return regionCommit(p, j, f, M, T, written, preAssigned, tree)
+end
+
 --[[v16k integ (kH): local ASSIGNS_LOCAL declared at H4]] -- v16j: (p, r, pc) -> the write assigns a live debug local (defined with the block code)
 function tryValueRegion(chunk, p, j, leaders, badPc, budgetPc, budgetEnd, budget0)
 	local f = j.pc + j.size
@@ -816,142 +961,6 @@ function tryValueRegion(chunk, p, j, leaders, badPc, budgetPc, budgetEnd, budget
 		end
 		error(tree, 0)
 	end
-	if containsNode(tree, MARK) then
-		return false
-	end
-	do
-		local span0 = 0
-		local q0 = j.pc
-		while q0 < M do
-			span0 += 1
-			q0 += p.code[q0].size
-		end
-		local limit0 = span0 * 8 + 40
-		if treeSize(tree, limit0 + 1) > limit0 then
-			return false
-		end
-	end
-	tree = simplify(tree, false)
-	-- v16j dispatch: a copy of a ref-captured local read late next to code that can change it (regress RD008)
-	if lateCopyHazard(p, tree) then
-		return false
-	end
-	-- v16j merge: the live-target refusal (names) comes after the dispatch check: a region refused for correctness
-	-- anyway does not mark p.liveRegionRefused (which only re-runs the analysis, where it would be refused again)
-	if liveTarget then
-		local function keepsOld(e)
-			if e.t == "regref" then
-				return e.r == T
-			elseif e.t == "ife" then
-				return keepsOld(e.a) or keepsOld(e.b)
-			elseif e.t == "bin" and (e.op == "and" or e.op == "or") then
-				return keepsOld(e.l) or keepsOld(e.r)
-			end
-			return false
-		end
-		if not keepsOld(tree) then
-			p.liveRegionRefused = true
-			return false
-		end
-	end
-	-- reject trees that blew up through duplication (statements are better then)
-	local span = 0
-	local q = j.pc
-	while q < M do
-		span += 1
-		q += p.code[q].size
-	end
-	if treeSize(tree, span * 3 + 13) > span * 3 + 12 then
-		return false
-	end
-	-- v16k fix_k: region lifting folds every write above T into the read that consumes it (canInline is always true
-	-- in region mode): the store itself disappears, so such a register must be a dead temporary at M. Not when a
-	-- closure shares its cell (`if c then y = 5; x = y + 1 else x = 2 end` with y captured by reference: bug K
-	-- family), nor when some path from M reads it before writing it (AD: the "temporaries above T" scan stops at
-	-- the end of M's block and after 64 instructions, so `... end; if d then return x, y end` was missed): search
-	-- every path. Checked last, for regions that are otherwise accepted
-	local function readFirst(w)
-		local F = p.regionFlow
-		if F and F.live then
-			return liveAt(p, M, w) -- already built for this call: a lookup
-		end
-		local found = flowSearch(p, M, function(i)
-			local reads, writes = readsWrites(i)
-			for _, x in reads do
-				if x == w then
-					return true
-				end
-			end
-			for _, x in writes do
-				if x == w then
-					return false
-				end
-			end
-			return nil
-		end, 256)
-		if found == nil then
-			return liveAt(p, M, w) -- long or unusual paths: the liveness sets of this collapseValueRegions call
-		end
-		return found
-	end
-	for w in written do
-		if w ~= T and (sharedCell(w) or (unsure[w] and readFirst(w))) then
-			return false
-		end
-	end
-	local reads, seen = {}, {}
-	local capRefs, capVals = nil, nil
-	local function collect(e)
-		if type(e) ~= "table" then
-			return
-		end
-		if e.t == "regref" then
-			if not seen[e.r] then
-				seen[e.r] = true
-				table.insert(reads, e.r)
-			end
-			return
-		end
-		-- v16i: a closure created inside the region captures registers: that is a read (like CAPTURE), and a
-		-- by-reference capture makes the register visible to the closure from here on (regress R056)
-		if e.t == "closure" then
-			for _, c in e.caps do
-				if c.kind == "reg" then
-					if not seen[c.r] then
-						seen[c.r] = true
-						table.insert(reads, c.r)
-					end
-					if c.ref then
-						capRefs = capRefs or {}
-						capRefs[c.r] = true
-					else
-						capVals = capVals or {}
-						capVals[c.r] = true
-					end
-				end
-			end
-		end
-		for _, v in e do
-			if type(v) == "table" then
-				collect(v)
-			end
-		end
-	end
-	collect(tree)
-	-- v16k deinline2: a captured definition needs a binding, not a value consumed inside this expression.
-	for r in written do
-		if (capRefs and capRefs[r]) or (capVals and capVals[r]) then
-			return false
-		end
-	end
-	local pc2 = f
-	while pc2 < M do
-		local i = p.code[pc2]
-		i.dead = true
-		pc2 += i.size
-	end
-	p.code[j.pc] = { op = -1, pseudo = true, pc = j.pc, size = M - j.pc, target = T, tree = tree, reads = reads,
-		capRefs = capRefs, capVals = capVals, a = T, b = 0, c = 0, d = 0, e = 0, preAssigned = preAssigned }
-	return true
+	return regionFinish(p, j, f, M, T, written, unsure, preAssigned, sharedCell, liveTarget, tree)
 end end --[[v16k integ (kH): close H4]]
 
