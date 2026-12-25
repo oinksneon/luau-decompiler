@@ -4783,6 +4783,186 @@ function Printer:dgTarget(tg, fctx)
 	end
 end
 
+-- v16k read2: a missing duplicate must not overwrite an already written field with a
+-- placeholder. Allocate the complete live template first, then replay the real prefix (R1/R4).
+function Printer:replayTemplate(s, fctx, out, r, v, var)
+	local replay = false
+	local written, left = {}, {}
+	for _, it in v.items do
+		if it.k and it.k.t == "k" then
+			written[it.k.v] = true
+			left[it.k.v] = (left[it.k.v] or 0) + 1
+		end
+	end
+	for _, key in v.templateKeys do
+		if (left[key.v] or 0) > 0 then
+			left[key.v] -= 1
+		elseif written[key.v] then
+			replay = true
+		end
+	end
+	if not replay then
+		return false
+	end
+	local allocation = table.clone(v)
+	allocation.items = {}
+	allocation.localDecl = not var or nil
+	local value = self:expr(allocation, fctx, 0)
+	if var then
+		var.lastUse = fctx.seq
+		self:fixfAssign(var, allocation, fctx) -- v16k fix-f (k-line port): read2's replay writes the local
+		noteWeb(fctx, r, s.pc, v)
+		self:line(out, fctx, var.name .. " = " .. value)
+	else
+		local name = self:newLocalName(fctx, r, s.pc, v)
+		var = fctx:declare(r, name)
+		noteWeb(fctx, r, s.pc, v)
+		self:line(out, fctx, "local " .. name .. " = " .. value)
+	end
+	for _, it in v.items do
+		var.lastUse = fctx.seq
+		self:line(out, fctx, var.name .. "[" .. self:expr(it.k, fctx, 0) .. "] = " .. self:expr(it.v, fctx, 0))
+	end
+	return true
+end
+
+function Printer:declareClosure(s, fctx, out, r, v)
+	local selfRef = false
+	local oldRef = false -- v16k fix_k (AP)
+	for _, c in v.caps do
+		if c.kind == "reg" and c.r == r then
+			selfRef = true
+			-- v16k fix_k (AP): made in another register and moved into r (MOVE coalescing of an O2-inlined
+			-- call): it captured r's previous value, not itself -- print the body before declaring the local
+			if v.dest and v.dest ~= r then
+				oldRef = true
+			end
+		end
+	end
+	local p = self.chunk.protos[v.proto]
+	-- v16k fix_p (DL): an inlined parameter's debug local must not rename the original function.
+	local debugName = fctx:initDebugName(r, s.pc)
+	local name = sanitize(p.debugname, true) or debugName
+	-- v16k fix_p (DL R23): keep the old written binding when renaming would enable O2 inlining.
+	-- Compare its final name: uniqueness or the receiver rule can already recover the proto name.
+	local protect = selfRef and debugName ~= nil and debugName ~= name
+	if protect then
+		protect = not self:namedDef(p, fctx:closureName(debugName, p, r, v.bindPc))
+	end
+	name = fctx:closureName(name, p, r, v.bindPc)
+	-- v16: `local function f` for every closure stored in a new local (same behaviour as
+	-- `local f = function` unless the body refers to f, and the name is unique so it cannot)
+	if not oldRef then
+		local declared = fctx:declare(r, name)
+		declared.inlineProto = v.proto -- v16k deinline2 BQ: watch this exact lexical binding for later writes.
+		fctx:bindClosure(v, declared) -- v16j: record this local function's definition (regress R3B_B1a)
+		noteWeb(fctx, r, s.pc, v)
+		-- v16k read1 (CP): `local function f` names the function f (Printer:namedDef); an anonymous original is
+		-- `local f = function`, or `local f` + `f = function` when the body refers to f (only `local function`
+		-- puts f in scope inside its own body; Luau inlines neither less nor more: `local f = function` is
+		-- inlined like `local function f`, `local f; f = function` never, like the original's assignment)
+		if self:namedDef(p, name) then
+			if protect then
+				self:line(out, fctx, "local " .. name)
+				self:line(out, fctx, self:closure(v, fctx, "function " .. name))
+			else
+				self:line(out, fctx, self:closure(v, fctx, "local function " .. name))
+			end
+		elseif selfRef then
+			self:line(out, fctx, "local " .. name)
+			self:line(out, fctx, self:closure(v, fctx, name .. " = function"))
+		else
+			self:line(out, fctx, self:closure(v, fctx, "local " .. name .. " = function"))
+		end
+		return
+	end
+	local str = self:closure(v, fctx, nil)
+	fctx:declare(r, name)
+	noteWeb(fctx, r, s.pc, v)
+	self:line(out, fctx, "local " .. name .. " = " .. str)
+end
+
+function Printer:replayNamedPrefix(s, fctx, out, r, v)
+	local ok, seen, namedPrefix = true, {}, true
+	for _, it in v.items do
+		if it.positional or not (it.k and it.k.t == "k" and it.k.kind == "string" and isIdent(it.k.v))
+			or seen[it.k.v] or MENTIONS_REG(it, r) then
+			ok = false
+			break
+		end
+		seen[it.k.v] = true
+		namedPrefix = namedPrefix and it.storeOp == OP.SETTABLEKS
+	end
+	-- v16k read2 BT: stripped optimized NEW5 twins are indistinguishable; prefer their natural source.
+	-- O0 stores and g2 local ranges retain the distinguishable literal form.
+	if ok and (self:emptyCtorBinding(fctx, r, s.pc)
+		or (not fctx.p.locvars and (self.tableHints or namedPrefix)))
+		and encodedHashSize(#v.items) < v.ntB
+		and encodedHashSize(#v.items + (v.predLocalHash or 0)) == v.ntB
+		and not self:singleLineSplitTable(fctx.p, r, s.pc, v.lastNamedHashPc) then
+		local name = self:newLocalName(fctx, r, s.pc, v)
+		fctx:declare(r, name)
+		noteWeb(fctx, r, s.pc, v)
+		self:line(out, fctx, "local " .. name .. " = {}")
+		fctx:noteRef(name) -- v16k fix_scopes D1
+		self.chunk.btTargetFollowing = true -- v16k read2 R29: this replay relies on target-level prediction.
+		for _, it in v.items do
+			if it.v.t == "closure" then
+				-- v16k read1 (CP): the named form only where the constructor field named the function too
+				local head = "function " .. name .. "." .. it.k.v
+				if not self:namedDef(self.chunk.protos[it.v.proto], it.k.v) then
+					head = name .. "." .. it.k.v .. " = function"
+				end
+				self:line(out, fctx, self:closure(it.v, fctx, head))
+			else
+				self:line(out, fctx, name .. "." .. it.k.v .. " = " .. self:expr(it.v, fctx, 0))
+			end
+		end
+		return true
+	end
+	return false
+end
+
+function Printer:assignFunctionPath(tg, v, fctx, out)
+	local p = self.chunk.protos[v.proto]
+	-- v16k read1 (CP): `function g()` / `function a.b()` / `function a:b()` name the function g / b; an anonymous
+	-- original is stored (`a.b = function`, no `:` sugar)
+	local named = self:namedDef(p, tg.t == "global" and tg.name or tg.key.v)
+	local selfMethod = false
+	if named and tg.t == "index" and p.numparams >= 1 and p.locvars then
+		local startPc = paramStartPc(p) -- v16k read1: `function Signal:Fire(...)` (RD3)
+		for _, lv in p.locvars do
+			if lv.reg == 0 and lv.startpc == startPc and lv.name == "self" then
+				selfMethod = true
+			end
+		end
+	end
+	-- v16k read1: explicit parameters (the first one named by uniqueName: self2) when code inside the method could
+	-- mean another `self` (a global, an enclosing closure variable reached by a de-inlined call; review R1, R2)
+	if selfMethod and methodSelfConflict(self, p, fctx) then
+		selfMethod = false
+	end
+	-- v16k fix-self: a capture printed `self` would mean the method's own self: read it through an alias local
+	-- declared here, or drop the sugar (regress R4B_self_alias_*, R4B_FS*)
+	local rename = nil
+	if selfMethod then
+		rename = self:selfAliases(v, p, fctx, out)
+		if not rename then
+			selfMethod = false
+		end
+	end
+	local path = self:expr(tg, fctx, 0)
+	if self.dgPending then self:dgTarget(tg, fctx) end
+	if not named then
+		self:line(out, fctx, self:closure(v, fctx, path .. " = function"))
+		return
+	end
+	if selfMethod then
+		path = string.gsub(path, "%.([A-Za-z0-9_]+)$", ":%1")
+	end
+	self:line(out, fctx, self:closure(v, fctx, "function " .. path, selfMethod, rename or nil))
+end
+
 function Printer:assign(s, fctx, out)
 	local targets, values = s.targets, s.values
 	-- v16k fix_wx: later writes, including nested functions, invalidate earlier builtin assumptions.
@@ -4844,46 +5024,10 @@ function Printer:assign(s, fctx, out)
 			v = table.clone(v)
 			v.localPrediction = true
 		end
-		-- v16k read2: a missing duplicate must not overwrite an already written field with a
-		-- placeholder. Allocate the complete live template first, then replay the real prefix (R1/R4).
-		local replay = false
 		if v.t == "table" and v.templateKeys and #v.items < #v.templateKeys then
-			local written, left = {}, {}
-			for _, it in v.items do
-				if it.k and it.k.t == "k" then
-					written[it.k.v] = true
-					left[it.k.v] = (left[it.k.v] or 0) + 1
-				end
+			if self:replayTemplate(s, fctx, out, r, v, var) then
+				return
 			end
-			for _, key in v.templateKeys do
-				if (left[key.v] or 0) > 0 then
-					left[key.v] -= 1
-				elseif written[key.v] then
-					replay = true
-				end
-			end
-		end
-		if replay then
-			local allocation = table.clone(v)
-			allocation.items = {}
-			allocation.localDecl = not var or nil
-			local value = self:expr(allocation, fctx, 0)
-			if var then
-				var.lastUse = fctx.seq
-				self:fixfAssign(var, allocation, fctx) -- v16k fix-f (k-line port): read2's replay writes the local
-				noteWeb(fctx, r, s.pc, v)
-				self:line(out, fctx, var.name .. " = " .. value)
-			else
-				local name = self:newLocalName(fctx, r, s.pc, v)
-				var = fctx:declare(r, name)
-				noteWeb(fctx, r, s.pc, v)
-				self:line(out, fctx, "local " .. name .. " = " .. value)
-			end
-			for _, it in v.items do
-				var.lastUse = fctx.seq
-				self:line(out, fctx, var.name .. "[" .. self:expr(it.k, fctx, 0) .. "] = " .. self:expr(it.v, fctx, 0))
-			end
-			return
 		end
 		if var then
 			var.lastUse = fctx.seq -- v13b: the existing variable's name is printed below
@@ -4912,100 +5056,14 @@ function Printer:assign(s, fctx, out)
 			return
 		end
 		if v.t == "closure" then
-			local selfRef = false
-			local oldRef = false -- v16k fix_k (AP)
-			for _, c in v.caps do
-				if c.kind == "reg" and c.r == r then
-					selfRef = true
-					-- v16k fix_k (AP): made in another register and moved into r (MOVE coalescing of an O2-inlined
-					-- call): it captured r's previous value, not itself -- print the body before declaring the local
-					if v.dest and v.dest ~= r then
-						oldRef = true
-					end
-				end
-			end
-			local p = self.chunk.protos[v.proto]
-			-- v16k fix_p (DL): an inlined parameter's debug local must not rename the original function.
-			local debugName = fctx:initDebugName(r, s.pc)
-			local name = sanitize(p.debugname, true) or debugName
-			-- v16k fix_p (DL R23): keep the old written binding when renaming would enable O2 inlining.
-			-- Compare its final name: uniqueness or the receiver rule can already recover the proto name.
-			local protect = selfRef and debugName ~= nil and debugName ~= name
-			if protect then
-				protect = not self:namedDef(p, fctx:closureName(debugName, p, r, v.bindPc))
-			end
-			name = fctx:closureName(name, p, r, v.bindPc)
-			-- v16: `local function f` for every closure stored in a new local (same behaviour as
-			-- `local f = function` unless the body refers to f, and the name is unique so it cannot)
-			if not oldRef then
-				local declared = fctx:declare(r, name)
-				declared.inlineProto = v.proto -- v16k deinline2 BQ: watch this exact lexical binding for later writes.
-				fctx:bindClosure(v, declared) -- v16j: record this local function's definition (regress R3B_B1a)
-				noteWeb(fctx, r, s.pc, v)
-				-- v16k read1 (CP): `local function f` names the function f (Printer:namedDef); an anonymous original is
-				-- `local f = function`, or `local f` + `f = function` when the body refers to f (only `local function`
-				-- puts f in scope inside its own body; Luau inlines neither less nor more: `local f = function` is
-				-- inlined like `local function f`, `local f; f = function` never, like the original's assignment)
-				if self:namedDef(p, name) then
-					if protect then
-						self:line(out, fctx, "local " .. name)
-						self:line(out, fctx, self:closure(v, fctx, "function " .. name))
-					else
-						self:line(out, fctx, self:closure(v, fctx, "local function " .. name))
-					end
-				elseif selfRef then
-					self:line(out, fctx, "local " .. name)
-					self:line(out, fctx, self:closure(v, fctx, name .. " = function"))
-				else
-					self:line(out, fctx, self:closure(v, fctx, "local " .. name .. " = function"))
-				end
-				return
-			end
-			local str = self:closure(v, fctx, nil)
-			fctx:declare(r, name)
-			noteWeb(fctx, r, s.pc, v)
-			self:line(out, fctx, "local " .. name .. " = " .. str)
+			self:declareClosure(s, fctx, out, r, v)
 			return
 		end
 		-- v16k read2 BT: only printed identifier fields fund an exact natural module allocation (R19).
 		if v.t == "table" and v.ntB and v.ntB > 0 and (v.ntAux or 0) == 0 and #v.items > 0
 			and not fctx.dispatch and v.predExtra ~= nil and (v.predLocalArr or 0) == 0 and Printer.shapeArrayExact(v)
 			and not v.predUnmodeled then
-			local ok, seen, namedPrefix = true, {}, true
-			for _, it in v.items do
-				if it.positional or not (it.k and it.k.t == "k" and it.k.kind == "string" and isIdent(it.k.v))
-					or seen[it.k.v] or MENTIONS_REG(it, r) then
-					ok = false
-					break
-				end
-				seen[it.k.v] = true
-				namedPrefix = namedPrefix and it.storeOp == OP.SETTABLEKS
-			end
-			-- v16k read2 BT: stripped optimized NEW5 twins are indistinguishable; prefer their natural source.
-			-- O0 stores and g2 local ranges retain the distinguishable literal form.
-			if ok and (self:emptyCtorBinding(fctx, r, s.pc)
-				or (not fctx.p.locvars and (self.tableHints or namedPrefix)))
-				and encodedHashSize(#v.items) < v.ntB
-				and encodedHashSize(#v.items + (v.predLocalHash or 0)) == v.ntB
-				and not self:singleLineSplitTable(fctx.p, r, s.pc, v.lastNamedHashPc) then
-				local name = self:newLocalName(fctx, r, s.pc, v)
-				fctx:declare(r, name)
-				noteWeb(fctx, r, s.pc, v)
-				self:line(out, fctx, "local " .. name .. " = {}")
-				fctx:noteRef(name) -- v16k fix_scopes D1
-				self.chunk.btTargetFollowing = true -- v16k read2 R29: this replay relies on target-level prediction.
-				for _, it in v.items do
-					if it.v.t == "closure" then
-						-- v16k read1 (CP): the named form only where the constructor field named the function too
-						local head = "function " .. name .. "." .. it.k.v
-						if not self:namedDef(self.chunk.protos[it.v.proto], it.k.v) then
-							head = name .. "." .. it.k.v .. " = function"
-						end
-						self:line(out, fctx, self:closure(it.v, fctx, head))
-					else
-						self:line(out, fctx, name .. "." .. it.k.v .. " = " .. self:expr(it.v, fctx, 0))
-					end
-				end
+			if self:replayNamedPrefix(s, fctx, out, r, v) then
 				return
 			end
 		end
@@ -5078,44 +5136,7 @@ function Printer:assign(s, fctx, out)
 
 	-- function a.b.c() / function a:b() sugar
 	if #targets == 1 and values[1].t == "closure" and targets[1].t ~= "reg" and self:isFuncPath(targets[1]) then
-		local tg = targets[1]
-		local p = self.chunk.protos[values[1].proto]
-		-- v16k read1 (CP): `function g()` / `function a.b()` / `function a:b()` name the function g / b; an anonymous
-		-- original is stored (`a.b = function`, no `:` sugar)
-		local named = self:namedDef(p, tg.t == "global" and tg.name or tg.key.v)
-		local selfMethod = false
-		if named and tg.t == "index" and p.numparams >= 1 and p.locvars then
-			local startPc = paramStartPc(p) -- v16k read1: `function Signal:Fire(...)` (RD3)
-			for _, lv in p.locvars do
-				if lv.reg == 0 and lv.startpc == startPc and lv.name == "self" then
-					selfMethod = true
-				end
-			end
-		end
-		-- v16k read1: explicit parameters (the first one named by uniqueName: self2) when code inside the method could
-		-- mean another `self` (a global, an enclosing closure variable reached by a de-inlined call; review R1, R2)
-		if selfMethod and methodSelfConflict(self, p, fctx) then
-			selfMethod = false
-		end
-		-- v16k fix-self: a capture printed `self` would mean the method's own self: read it through an alias local
-		-- declared here, or drop the sugar (regress R4B_self_alias_*, R4B_FS*)
-		local rename = nil
-		if selfMethod then
-			rename = self:selfAliases(values[1], p, fctx, out)
-			if not rename then
-				selfMethod = false
-			end
-		end
-		local path = self:expr(tg, fctx, 0)
-		if self.dgPending then self:dgTarget(tg, fctx) end
-		if not named then
-			self:line(out, fctx, self:closure(values[1], fctx, path .. " = function"))
-			return
-		end
-		if selfMethod then
-			path = string.gsub(path, "%.([A-Za-z0-9_]+)$", ":%1")
-		end
-		self:line(out, fctx, self:closure(values[1], fctx, "function " .. path, selfMethod, rename or nil))
+		self:assignFunctionPath(targets[1], values[1], fctx, out)
 		return
 	end
 
