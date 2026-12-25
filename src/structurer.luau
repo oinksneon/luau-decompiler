@@ -1027,7 +1027,7 @@ local function flattenGuardRuns(list)
 	if n > MAX_GUARD_RUN then
 		for _ = 1, n do
 			local g = table.remove(list)
-			-- v16k fix_gij: a guard whose cond was replaced after markGuard (e.g. a re-oriented staged flag) continues
+			-- v16k fix_gij: a guard whose cond was replaced after markTailGuard (e.g. a re-oriented staged flag) continues
 			-- exactly when its current cond is false (bug BF)
 			local contCond = g.contFor == g.cond and g.contCond or Un("not", g.cond)
 			table.insert(list, { t = "if", cond = contCond, thenB = { { t = "continue" } }, pc = g.pc, s = g.s, m = g.ft,
@@ -1792,6 +1792,105 @@ function Structurer:emitTest(out, ch, target, pc)
 	end
 end
 
+function Structurer:trySingleExit(out, b, ch, e)
+	local target = ch.exits[1]
+	if target >= ch.ft and target <= e then
+		for _, bb in self.p.blocks do
+			if bb.start >= ch.ft and bb.start < target and self.reachable[bb]
+				and not (isJumpOnly(bb) and self:resolveTrivial(bb.start, nil) == target) then
+				return nil
+			end
+		end
+		self:emitTest(out, ch, target, b.term.pc)
+		return target
+	end
+	return nil
+end
+
+function Structurer:branchContext(c, guards, depth)
+	local c2 = table.clone(c)
+	c2.guards, c2.depth = guards, depth
+	return c2
+end
+
+function Structurer:markTailGuard(st, ch, other, ft)
+	st.guard, st.contCond, st.ft = true, self:chainCond(ch, other), ft
+	-- v16k fix_gij: contCond is only valid for the cond it was derived with (flattenGuardRuns; bug BF)
+	st.contFor = st.cond
+end
+
+function Structurer:conditionalBoundary(bStart, ft, other, e, ctx)
+	local thenEnd, merge = other, other
+	local lastBlock = self:blockEndingAt(other)
+	local lastI = lastBlock and lastBlock.term
+	-- A do-return in an inlined arm leaves dead statements between the
+	-- live jump to the caller and the start of the other arm.
+	if lastBlock and not lastI and not self.reachable[lastBlock] and lastBlock.start > ft then
+		local live = self:blockEndingAt(lastBlock.start)
+		if live and live.start == ft and live.term and (live.term.op == OP.JUMP or live.term.op == OP.JUMPX)
+			and jumpTarget(live.term) > other and jumpTarget(live.term) <= e then
+			if self.earlyExitRecovery then
+				lastBlock, lastI = live, live.term
+			else
+				self.earlyExitWanted = true
+			end
+		end
+	end
+	-- the jump that skips the else-branch marks the if/else boundary even when it is unreachable
+	-- (e.g. the then-branch ends in a loop whose exit was redirected past it)
+	-- v15: also when the whole last block is dead code (an inlined function's implicit `return nil` path;
+	-- regress R037): dead blocks are never printed, but their jump still marks the boundary
+	if lastI and (lastI.op == OP.JUMP or lastI.op == OP.JUMPX) then
+		local x = jumpTarget(lastI)
+		-- v16j: a continue (including a CLOSEUPVALS + JUMP tail) exits the loop body, not an else-arm.
+		-- Keep it inside the then-region so a nested guard need not duplicate the remainder (regress RF06).
+		-- #203: only while something else enters the would-be else part (Structurer:thenEntersElse)
+		local loopContinue = self.loopExitRecovery and (x == ctx.cont or x == ctx.cont2)
+			and self:thenEntersElse(bStart, ft, other, x)
+		if x > other and x <= e and x ~= ctx.brk and not loopContinue then
+			thenEnd = lastI.pc
+			merge = x
+			if self.reachable[lastBlock] then
+				self:entered(x) -- v16k fix_gij: the then-branch's end jump continues there (F6 / F7)
+			end
+		elseif x > e and ctx.follows and ctx.follows[x] and x ~= ctx.brk
+			and (x ~= ctx.cont or not self:thenEntersElse(bStart, ft, other, e)) then
+			-- the then-branch jumps to where the enclosing region continues: everything after this
+			-- if (up to the end of the region) is effectively its else-branch
+			thenEnd = lastI.pc
+			merge = e
+			if self.reachable[lastBlock] then
+				self:entered(x) -- v16k fix_gij: see above
+			end
+		end
+	end
+	return thenEnd, merge, lastBlock, lastI
+end
+
+function Structurer:tryDuplicateElse(out, ft, other, e, ctx, cond, lastBlock, lastI, guards, depth1, s)
+	local p = self.p
+	local x = jumpTarget(lastI)
+	local dupSize = 0
+	for q = other, x - 1 do
+		if p.code[q] and not p.code[q].dead then
+			dupSize += 1
+		end
+	end
+	-- v16k fix_gij: duplicate the else part only if every exit continues at x (Structurer:exitsPast; bug BG)
+	if x > other and x <= e and x ~= ctx.brk and x ~= ctx.cont and lastBlock.start >= ft
+		and dupSize <= 24 and self.dupBudget >= dupSize and not self:exitsPast(other, x, e, ctx) then
+		self.dupBudget -= dupSize
+		local thenB = lastBlock.start > ft and self:range(ft, lastBlock.start, self:branchContext(ctx, guards, depth1)) or {}
+		self:appendStmts(thenB, lastBlock.stmts)
+		table.insert(thenB, { t = "if", cond = self:chainCond({ nodes = { lastBlock } }, other),
+			thenB = self:range(other, x, self:branchContext(ctx, guards, depth1)), pc = lastI.pc, s = lastI.pc, m = x, hoist = {} })
+		table.insert(out, { t = "if", cond = cond, thenB = thenB, elseB = self:range(other, x, self:branchContext(ctx, guards, ctx.depth)),
+			pc = s, s = s, m = x, hoist = self:hoistInfo(s, x) })
+		return x
+	end
+	return nil
+end
+
 function Structurer:conditionalBody(out, b, e, ctx)
 	local p = self.p
 	local ch = self:chain(b, e)
@@ -1799,21 +1898,8 @@ function Structurer:conditionalBody(out, b, e, ctx)
 	-- evaluation, then skip only dead code and bare jumps to that same continuation (regress RF09-RF11).
 	-- Reintroducing the raw edges here would invent a then/else boundary inside the dead arm.
 	if self.singleExitRecovery and #ch.exits == 1 then
-		local target = ch.exits[1]
-		if target >= ch.ft and target <= e then
-			local safe = true
-			for _, bb in p.blocks do
-				if bb.start >= ch.ft and bb.start < target and self.reachable[bb]
-					and not (isJumpOnly(bb) and self:resolveTrivial(bb.start, nil) == target) then
-					safe = false
-					break
-				end
-			end
-			if safe then
-				self:emitTest(out, ch, target, b.term.pc)
-				return target
-			end
-		end
+		local res = self:trySingleExit(out, b, ch, e)
+		if res ~= nil then return res end
 	end
 	if #ch.exits ~= 2 then
 		-- v16k fix_gij: `raw`: see Structurer:chainCond (the chain marked nothing, Structurer:chain)
@@ -1908,27 +1994,6 @@ function Structurer:conditionalBody(out, b, e, ctx)
 	-- nesting depth: then-branches and loop bodies add a level; else-branches stay at this level (elseif chains
 	-- print flat)
 	local depth1 = (ctx.depth or 0) + 1
-	-- context for a then-branch nested in the statement built here (elseCtx: for an else-branch)
-	local function withGuards(c)
-		local c2 = table.clone(c)
-		c2.guards = guards
-		c2.depth = depth1
-		return c2
-	end
-	local function elseCtx(c)
-		local c2 = table.clone(c)
-		c2.guards = guards
-		c2.depth = ctx.depth
-		return c2
-	end
-	local function markGuard(st)
-		if asGuard and not st.elseB then
-			st.guard, st.contCond, st.ft = true, self:chainCond(ch, other), ft
-			-- v16k fix_gij: contCond is only valid for the cond it was derived with (flattenGuardRuns; bug BF)
-			st.contFor = st.cond
-		end
-		return st
-	end
 	-- v16i: on recovery, stage an effectful and/or tail before choosing the if/else boundary.
 	local staged = self:stageCondition(out, ch, ft, other, e, s, ctx)
 	if staged then
@@ -1939,74 +2004,14 @@ function Structurer:conditionalBody(out, b, e, ctx)
 		if recovered then return recovered end
 	end
 	if other > ft and other <= e then
-		local thenEnd, merge = other, other
-		local lastBlock = self:blockEndingAt(other)
-		local lastI = lastBlock and lastBlock.term
-		-- A do-return in an inlined arm leaves dead statements between the
-		-- live jump to the caller and the start of the other arm.
-		if lastBlock and not lastI and not self.reachable[lastBlock] and lastBlock.start > ft then
-			local live = self:blockEndingAt(lastBlock.start)
-			if live and live.start == ft and live.term and (live.term.op == OP.JUMP or live.term.op == OP.JUMPX)
-				and jumpTarget(live.term) > other and jumpTarget(live.term) <= e then
-				if self.earlyExitRecovery then
-					lastBlock, lastI = live, live.term
-				else
-					self.earlyExitWanted = true
-				end
-			end
-		end
-		-- the jump that skips the else-branch marks the if/else boundary even when it is unreachable
-		-- (e.g. the then-branch ends in a loop whose exit was redirected past it)
-		-- v15: also when the whole last block is dead code (an inlined function's implicit `return nil` path;
-		-- regress R037): dead blocks are never printed, but their jump still marks the boundary
-		if lastI and (lastI.op == OP.JUMP or lastI.op == OP.JUMPX) then
-			local x = jumpTarget(lastI)
-			-- v16j: a continue (including a CLOSEUPVALS + JUMP tail) exits the loop body, not an else-arm.
-			-- Keep it inside the then-region so a nested guard need not duplicate the remainder (regress RF06).
-			-- #203: only while something else enters the would-be else part (Structurer:thenEntersElse)
-			local loopContinue = self.loopExitRecovery and (x == ctx.cont or x == ctx.cont2)
-				and self:thenEntersElse(b.start, ft, other, x)
-			if x > other and x <= e and x ~= ctx.brk and not loopContinue then
-				thenEnd = lastI.pc
-				merge = x
-				if self.reachable[lastBlock] then
-					self:entered(x) -- v16k fix_gij: the then-branch's end jump continues there (F6 / F7)
-				end
-			elseif x > e and ctx.follows and ctx.follows[x] and x ~= ctx.brk
-				and (x ~= ctx.cont or not self:thenEntersElse(b.start, ft, other, e)) then
-				-- the then-branch jumps to where the enclosing region continues: everything after this
-				-- if (up to the end of the region) is effectively its else-branch
-				thenEnd = lastI.pc
-				merge = e
-				if self.reachable[lastBlock] then
-					self:entered(x) -- v16k fix_gij: see above
-				end
-			end
-		end
+		local thenEnd, merge, lastBlock, lastI = self:conditionalBoundary(b.start, ft, other, e, ctx)
 		local cond = self:chainCond(ch, ft)
 		local join = self.tailExitRecovery and self:oneShotTail(out, ch, ft, other, merge, e, ctx, cond)
 		if join then return join end
 		-- then-branch ending in a conditional jump past the else-region: duplicate the else part
 		if merge == other and lastI and COND_JUMPS[lastI.op] and lastI.pc + lastI.size == other and self.reachable[lastBlock] then
-			local x = jumpTarget(lastI)
-			local dupSize = 0
-			for q = other, x - 1 do
-				if p.code[q] and not p.code[q].dead then
-					dupSize += 1
-				end
-			end
-			-- v16k fix_gij: ... and only if every exit of the else part continues at x (Structurer:exitsPast; bug BG)
-			if x > other and x <= e and x ~= ctx.brk and x ~= ctx.cont and lastBlock.start >= ft
-				and dupSize <= 24 and self.dupBudget >= dupSize and not self:exitsPast(other, x, e, ctx) then
-				self.dupBudget -= dupSize
-				local thenB = lastBlock.start > ft and self:range(ft, lastBlock.start, withGuards(ctx)) or {}
-				self:appendStmts(thenB, lastBlock.stmts)
-				table.insert(thenB, { t = "if", cond = self:chainCond({ nodes = { lastBlock } }, other),
-					thenB = self:range(other, x, withGuards(ctx)), pc = lastI.pc, s = lastI.pc, m = x, hoist = {} })
-				table.insert(out, { t = "if", cond = cond, thenB = thenB, elseB = self:range(other, x, elseCtx(ctx)), pc = s,
-					s = s, m = x, hoist = self:hoistInfo(s, x) })
-				return x
-			end
+			local res = self:tryDuplicateElse(out, ft, other, e, ctx, cond, lastBlock, lastI, guards, depth1, s)
+			if res ~= nil then return res end
 		end
 		local follows = { [merge] = true }
 		if merge == e and ctx.follows then
@@ -2029,8 +2034,10 @@ function Structurer:conditionalBody(out, b, e, ctx)
 		if merge ~= other then
 			elseB = self:range(other, merge, sub)
 		end
-		table.insert(out, markGuard({ t = "if", cond = cond, thenB = thenB, elseB = elseB, pc = s, s = s, m = merge,
-			hoist = self:hoistInfo(s, merge) }))
+		local st = { t = "if", cond = cond, thenB = thenB, elseB = elseB, pc = s, s = s, m = merge,
+			hoist = self:hoistInfo(s, merge) }
+		if asGuard and not st.elseB then self:markTailGuard(st, ch, other, ft) end
+		table.insert(out, st)
 		return merge
 	end
 	if ctx.elseStart and other == ctx.elseStart and other >= e and ctx.elseFor == e then
@@ -2050,9 +2057,9 @@ function Structurer:conditionalBody(out, b, e, ctx)
 			local thenB
 			if ft > e then
 				thenB = {}
-				self:jumpTo(thenB, ft, e, e, withGuards(ctx))
+				self:jumpTo(thenB, ft, e, e, self:branchContext(ctx, guards, depth1))
 			else
-				thenB = self:range(ft, e, withGuards(ctx))
+				thenB = self:range(ft, e, self:branchContext(ctx, guards, depth1))
 			end
 			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
 			table.insert(out, { t = "if", cond = self:chainCond(ch, ft), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
@@ -2085,7 +2092,7 @@ function Structurer:conditionalBody(out, b, e, ctx)
 		if size <= 40 and self.dupBudget >= size then
 			self.dupBudget -= size
 			local copyCtx = { brk = ctx.brk, brk2 = ctx.brk2, cont = ctx.cont, cont2 = ctx.cont2, guards = guards, depth = ctx.depth }
-			local thenB = self:range(other, e, withGuards(ctx))
+			local thenB = self:range(other, e, self:branchContext(ctx, guards, depth1))
 			local elseB = self:range(ctx.elseStart, ctx.elseEnd, copyCtx)
 			table.insert(out, { t = "if", cond = self:chainCond(ch, other), thenB = thenB, elseB = elseB, pc = s, s = s, m = e,
 				hoist = self:hoistInfo(s, e) })
@@ -2113,10 +2120,12 @@ function Structurer:conditionalBody(out, b, e, ctx)
 				return e
 			end
 		else
-			rest = self:range(ft, e, withGuards(ctx))
+			rest = self:range(ft, e, self:branchContext(ctx, guards, depth1))
 		end
-		table.insert(out, markGuard({ t = "if", cond = self:chainCond(ch, ft), thenB = rest, pc = s, s = s, m = e,
-			hoist = self:hoistInfo(s, e) }))
+		local st = { t = "if", cond = self:chainCond(ch, ft), thenB = rest, pc = s, s = s, m = e,
+			hoist = self:hoistInfo(s, e) }
+		if asGuard and not st.elseB then self:markTailGuard(st, ch, other, ft) end
+		table.insert(out, st)
 		return e
 	end
 	local exitStmts = self:exitBlockStmts(other)
