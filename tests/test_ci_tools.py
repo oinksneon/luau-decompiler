@@ -270,6 +270,13 @@ class WorkflowTools(unittest.TestCase):
                 for i, build in enumerate(points[-1]["builds"]):
                     self.assertEqual(build["samples"], [initial] * 3 + [1] * 5 + [0.375 + i / 8])
                     self.assertEqual(build["cpu_ratio"], (0.75, 1)[i])
+        # Skip the six extra refinement rounds when a build's three-round minimum already exceeds 10 s.
+        slow = [Mock(run=Mock(side_effect=[(0, b"a"), (11, b"a"), (12, b"a"), (13, b"a")])),
+                Mock(run=Mock(side_effect=[(0, b"a"), (0.5, b"a"), (0.5, b"a"), (0.5, b"a")]))]
+        builds, final = scale_r3.measure(slow, b"", True, None)
+        self.assertTrue(final)
+        self.assertEqual([len(b["samples"]) for b in builds], [3, 3])
+        self.assertEqual([b["cpu"] for b in builds], [11, 0.5])
 
     def test_scaling_family_configs(self):
         args = ["scale_r3.py", "--base", "base", "--candidates", "copy", "--families", "straight,deinline_methods"]
@@ -286,10 +293,12 @@ class WorkflowTools(unittest.TestCase):
             self.assertEqual(scale_r3.report([shard]), 0)
 
     def test_scaling_verdict(self):
-        def check(times, sizes=(1, 2, 4), name="straight", base_sizes=(1, 2, 4), source=(1, 2, 4)):
-            points = [{"source": text, "builds": [{"cpu": base, "bytes": ref},
-                                                  {"cpu": cpu, "bytes": size, "equal": size == ref}]}
-                      for base, cpu, size, ref, text in zip((1, 2, 4), times, sizes, base_sizes, source)]
+        def check(times, sizes=(1, 2, 4), name="straight", base_sizes=(1, 2, 4), source=(1, 2, 4),
+                  bytecode=(1, 2, 4)):
+            points = [{"source": text, "bytecode": bc,
+                       "builds": [{"cpu": base, "bytes": ref},
+                                  {"cpu": cpu, "bytes": size, "equal": size == ref}]}
+                      for base, cpu, size, ref, text, bc in zip((1, 2, 4), times, sizes, base_sizes, source, bytecode)]
             return verdict(points, 1, FAMILIES[name])[:2]
 
         self.assertEqual(check((1, 2, 4.4)), ("PASS", []))
@@ -300,6 +309,15 @@ class WorkflowTools(unittest.TestCase):
         self.assertEqual(check((1, 2, 4), (1, 4, 16), "dn", (1, 4, 16)), ("XFAIL", ["bytes"]))
         self.assertEqual(check((1, 2, 4), name="dn"), ("XPASS", []))
         self.assertEqual(check((1, 4, 16), name="dn"), ("FAIL", ["slope", "time", "class"]))
+        # Crossing JUMPX raises bytecode p to ~1.30, raising the CPU limit to bc_p + 0.15 (~1.45).
+        bc_jumpx = (100, 200, 605)
+        for last_cpu, reasons in ((7.3, []), (7.6, ["class"])):
+            times = (1, 2.4, last_cpu)
+            points = [{"source": s, "bytecode": bc,
+                       "builds": [{"cpu": t, "bytes": s}, {"cpu": t, "bytes": s, "equal": True}]}
+                      for t, s, bc in zip(times, (1, 2, 4), bc_jumpx)]
+            self.assertEqual(verdict(points, 1, FAMILIES["guards"], identical=True)[:2],
+                             ("FAIL" if reasons else "PASS", reasons))
         # A quadratic source (p 2.0) raises the output-byte limit to 2.05: p 2.04 passes, p 2.06 fails.
         for size, reasons in ((1690, []), (1740, ["bytes"])):
             sizes = (100, 400, size)
@@ -338,6 +356,15 @@ class WorkflowTools(unittest.TestCase):
                 chunk = Chunk(H.compile_src(family.source(family.cap), *config))
                 refs = [b for _, op, a, b, *_ in chunk.protos[chunk.main].code if op == OP["CAPTURE"] and a == 1]
                 self.assertEqual(len(set(refs)), family.cap)
+
+    def test_scaling_guards_jumpx(self):
+        from bundle.luaubc import OP
+
+        family = FAMILIES["guards"]
+        for config in family.configs:
+            with self.subTest(config=config):
+                chunk = Chunk(H.compile_src(family.source(family.cap), *config))
+                self.assertIn(OP["JUMPX"], {op for proto in chunk.protos for _, op, *_ in proto.code})
 
     def test_suite_stats(self):
         report = subprocess.check_output([sys.executable, TESTS / "suite_stats.py"], text=True)

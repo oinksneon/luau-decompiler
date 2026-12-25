@@ -652,11 +652,21 @@ because O2 inlines the calls and de-inlining requires line information.
 At O1g1 and O2g1, `split_setlist` grows the number of separate split constructors
 in one function and `split_setlist_tail` grows the positional tail of one split
 constructor. These isolate repeated whole-function and prefix scans respectively.
+`guards` grows the number of `continue` guards in one `while` loop. At its
+cap of 16000, also used by the screen, the guards take about 48K instruction
+words at O2g0, past Luau's 16-bit jump range, so the compiler inserts JUMPX
+trampolines (#58). With v16j as the base, its quadratic guard cost (#100)
+ends the series at n=2000, before JUMPX is reached; with v17_verified
+(pre-#220) as the base, adaptive stopping reaches n=16000 where v17_verified
+falls back to a slow state machine (~10–15 min for `guards` with the 10 s
+extra-round cap below).
 Each runner uses a separate VM
 in one process, warming each build once per size, then alternating builds
 for three rounds. At the last size (including screen caps and adaptive
-stops), continue for six more rounds without another warm-up. The first
-three rounds determine when to stop; the minimum across all nine final
+stops), continue for six more rounds without another warm-up unless any
+build's three-round minimum already exceeds 10 seconds (bounding cliff
+inputs such as pre-#220 `guards` at n=16000). The first
+three rounds determine when to stop; the minimum across all final
 samples determines the reported CPU time and ratios. Collection stays
 outside the timer. Never compare times across jobs.
 
@@ -674,6 +684,10 @@ above 0.5 fails for differing output regardless of that increment. This
 avoids flagging constant savings as steeper growth while still catching
 quadratic growth from a small starting size. Linear
 families also require CPU and output-byte exponents at most 1.3. If the
+compiled bytecode's own exponent plus 0.15 is higher, that becomes the CPU
+limit: crossing Luau's 16-bit jump range in `guards` inserts a trampoline
+per guard, tripling the bytecode over the last doubling (`bc_p ≈ 1.30`) even
+for strictly linear-in-bytecode work. If the
 source text's own byte exponent plus 0.05 is higher, that becomes the
 output-byte limit: `nested_if` indents its source one tab per level, as the
 output does, so faithful output grows quadratically. The margin is small

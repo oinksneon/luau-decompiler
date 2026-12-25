@@ -190,7 +190,8 @@ FAMILIES = {
     "concat": Family(lambda n: "local x = ...\nreturn " + " .. ".join(["x"] * n), 15, 240),
     "closures": Family(stress.many_closures, 64, 2048),
     "nested_functions": Family(lambda n: "return function()\n" * n + "return 1\n" + "end\n" * n, 8, 128, 95),
-    "guards": Family(lambda n: stress.guards_plain("while", n), 125, 2000),
+    # Crosses the 16-bit jump range at the cap, so the compiler inserts JUMPX trampolines (#58).
+    "guards": Family(lambda n: stress.guards_plain("while", n), 125, 16000),
     "line": Family(lambda n: "local x = ...; return x" + " + x" * n, 25, 200),
     "functions": Family(lambda n: "local t = {}\n" + "".join(
         f"function t.f{i}(x) return x + {i} end\n" for i in range(n)) + "return t", 128, 4096),
@@ -220,7 +221,7 @@ FAMILIES = {
     "split_setlist": Family(split_setlist, 250, 1000, configs=((1, 1), (2, 1))),
     "split_setlist_tail": Family(split_setlist_tail, 5000, 20000, configs=((1, 1), (2, 1))),
 }
-SCREEN = {"cb": 1000, "db": 1000, "de": 500, "du": 8192, "dn": 16, "dv": 128, "straight": 1024}
+SCREEN = {"cb": 1000, "db": 1000, "de": 500, "du": 8192, "dn": 16, "dv": 128, "straight": 1024, "guards": 16000}
 LIMIT = {"linear": 1.3}
 
 
@@ -282,7 +283,7 @@ def measure(runners, bc, at_cap, previous_cpu):
     # Freeze the stopping decision before refining the final minima.
     cpu = min(samples[0])
     final = at_cap or (previous_cpu is not None and (cpu >= 2 or cpu * (cpu / previous_cpu) > 4))
-    if final:
+    if final and max(min(times) for times in samples) <= 10:
         for _ in range(6):
             run_round()
     builds = [{"cpu": min(times), "samples": times, "bytes": len(text), "equal": text == outputs[0],
@@ -335,7 +336,9 @@ def verdict(points, index, family, identical=False):
     if not last[index]["equal"] and delta > 0.15 and (inc > 1.05 * base_inc or delta > 0.5):
         failures.append("bytes-slope")
     relative = bool(failures)
-    if candidate > LIMIT[family.expected]:
+    # CPU may grow like the compiled bytecode itself (crossing Luau's JUMPX threshold adds trampolines to each guard).
+    bytecode = math.log2(points[-1]["bytecode"] / points[-3]["bytecode"]) / 2
+    if candidate > max(LIMIT[family.expected], bytecode + 0.15):
         failures.append("class")
     # Output may grow like the source text itself (nested_if indents one tab per level, so its source is quadratic).
     source = math.log2(points[-1]["source"] / points[-3]["source"]) / 2
