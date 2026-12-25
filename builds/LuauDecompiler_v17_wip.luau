@@ -1428,6 +1428,180 @@ local function computeLeaders(p)
 	return leaders
 end
 
+-- computeDefUse's blocks (straight-line runs, by start pc) and block-level liveness, with the liveness pass's kill
+-- sets and block predecessors (lazy mode)
+local function duBlockFacts(p, knownLeaders, insns)
+	local leaders = knownLeaders or computeLeaders(p)
+	local blockAt = {}
+	do
+		local cur = nil
+		for _, i in insns do
+			if leaders[i.pc] or not cur then
+				cur = { start = i.pc, insns = {}, sum = {} }
+				blockAt[i.pc] = cur
+			end
+			table.insert(cur.insns, i)
+			if jumpTarget(i) or i.op == OP.RETURN then
+				cur = nil
+			end
+		end
+	end
+	-- block-level liveness: liveIn[b][r] = r may be read on some path from the start of b before being written
+	local liveIn = {}
+	-- v16k perf_c1: the least fixpoint of liveIn[b] = gen[b] + (liveIn[s] - kill[b]) over b's successor blocks s, by
+	-- delta propagation: each register added to liveIn[b] (gen first) is pushed once along every edge into b
+	-- (unless the predecessor kills it). Before: round-robin passes over all blocks re-scanning every successor's
+	-- whole set until nothing changed. Same gen / kill, same fixpoint; liveIn is only used for membership.
+	local kill, preds, delta, pending = {}, {}, {}, {}
+	for _, b in blockAt do
+		local g, k, d = {}, {}, {}
+		for _, j in b.insns do
+			for _, r in j.reads do
+				if not k[r] and not g[r] then
+					g[r] = true
+					table.insert(d, r)
+				end
+			end
+			for _, r in j.writes do
+				k[r] = true
+			end
+		end
+		kill[b] = k
+		liveIn[b] = g
+		for _, sp in b.insns[#b.insns].succ do
+			local sb = blockAt[sp]
+			if sb then
+				local pl = preds[sb]
+				if not pl then
+					pl = {}
+					preds[sb] = pl
+				end
+				table.insert(pl, b)
+			end
+		end
+		if #d > 0 then
+			delta[b] = d
+			table.insert(pending, b)
+		end
+	end
+	while #pending > 0 do
+		local b = table.remove(pending)
+		local d = delta[b]
+		delta[b] = nil
+		for _, pb in preds[b] or NO_REGS do
+			local li, k = liveIn[pb], kill[pb]
+			local pd = delta[pb]
+			for _, r in d do
+				if not li[r] and not k[r] then
+					li[r] = true
+					if not pd then
+						pd = {}
+						delta[pb] = pd
+						table.insert(pending, pb)
+					end
+					table.insert(pd, r)
+				end
+			end
+		end
+	end
+	return blockAt, liveIn, kill, preds
+end
+
+-- v16j perf: in a long block computeDefUse's chain jumps from one access of its register to the next instead of
+-- stepping through every instruction (a value that stays live to the end of a long straight-line block -- e.g.
+-- many locals that are never reassigned -- made the walk quadratic). Only regular blocks qualify: every
+-- instruction but the last has the next one (at pc + size, same object in p.code) as its only successor, so
+-- the step-by-step chain passes all of them in order, no liveness check or stamp applies inside the block
+-- (walkDef only looks at block starts), and only instructions reading / writing the register act.
+local function duLongIndex(blockAt, code)
+	local longPos, longBlockOf, longEv = {}, {}, {}
+	for _, b in blockAt do
+		local ins = b.insns
+		local n = #ins
+		if n >= 16 then
+			local regular = true
+			for t = 1, n - 1 do
+				local x, y = ins[t], ins[t + 1]
+				local s = x.succ
+				if #s ~= 1 or s[1] ~= y.pc or y.pc <= x.pc or code[y.pc] ~= y then
+					regular = false
+					break
+				end
+			end
+			if regular then
+				for t = 1, n do
+					longPos[ins[t]] = t
+					longBlockOf[ins[t]] = b
+				end
+			end
+		end
+	end
+	-- register -> ascending indices of the block's instructions that read or write it (built on first use)
+	local function accessesIn(b)
+		local ev = longEv[b]
+		if not ev then
+			ev = {}
+			for t, j in b.insns do
+				for _, r in j.reads do
+					local l = ev[r]
+					if not l then
+						l = {}
+						ev[r] = l
+					end
+					if l[#l] ~= t then
+						table.insert(l, t)
+					end
+				end
+				for _, r in j.writes do
+					local l = ev[r]
+					if not l then
+						l = {}
+						ev[r] = l
+					end
+					if l[#l] ~= t then
+						table.insert(l, t)
+					end
+				end
+			end
+			longEv[b] = ev
+		end
+		return ev
+	end
+	return longPos, longBlockOf, accessesIn
+end
+
+-- the lazy mode's guard (G1) - (G3), see computeDefUse
+local function duAllowsLazy(blockAt, code, insns)
+	for _, b in blockAt do
+		local ins = b.insns
+		local n = #ins
+		for t = 1, n - 1 do
+			local x, y = ins[t], ins[t + 1]
+			local s = x.succ
+			if #s ~= 1 or s[1] ~= y.pc or y.pc <= x.pc or code[y.pc] ~= y then
+				return false
+			end
+		end
+		for _, sp in ins[n].succ do
+			local sb, o = blockAt[sp], code[sp]
+			if (sb and o ~= sb.insns[1]) or (not sb and o and not o.dead) then
+				return false
+			end
+		end
+	end
+	for _, x in insns do
+		local w = x.writes
+		for c = 1, #w do
+			for d = c + 1, #w do
+				if w[c] == w[d] then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
 -- reaching definitions / def-use chains at instruction granularity
 local function computeDefUse(p, knownLeaders, lazyOk)
 	local insns = {}
@@ -1486,21 +1660,10 @@ local function computeDefUse(p, knownLeaders, lazyOk)
 	end
 	-- Block-level version of the per-instruction search (finds exactly the same set of uses; callers only
 	-- depend on the set, not the order). Blocks are straight-line runs, entered only at their first instruction.
-	local leaders = knownLeaders or computeLeaders(p)
-	local blockAt = {}
-	do
-		local cur = nil
-		for _, i in insns do
-			if leaders[i.pc] or not cur then
-				cur = { start = i.pc, insns = {}, sum = {} }
-				blockAt[i.pc] = cur
-			end
-			table.insert(cur.insns, i)
-			if jumpTarget(i) or i.op == OP.RETURN then
-				cur = nil
-			end
-		end
-	end
+	-- v16k perf_c1 (CB): duKill / duPreds are the liveness pass's kill sets and block predecessors (lazy mode)
+	local blockAt, liveIn, duKill, duPreds = duBlockFacts(p, knownLeaders, insns)
+	local code = p.code
+	local longPos, longBlockOf, accessesIn = duLongIndex(blockAt, code)
 	-- membership in an instruction's (tiny) read / write arrays
 	local function inList(list, r)
 		for k = 1, #list do
@@ -1510,7 +1673,6 @@ local function computeDefUse(p, knownLeaders, lazyOk)
 		end
 		return false
 	end
-	local accessesIn -- v16k perf_c1: forward declaration (defined with the long-block index below)
 	-- for register reg: instructions that read it before (and including) its first write, and whether it is written
 	local function summary(b, reg)
 		local sm = b.sum[reg]
@@ -1574,131 +1736,9 @@ local function computeDefUse(p, knownLeaders, lazyOk)
 	end
 	-- Fast path, same result as walk(): follow the chain of single forward successors first. Most temporaries
 	-- are used and overwritten inside one straight-line run, so the general graph walk is rarely needed.
-	local code = p.code
 	-- v16k perf_c1: addUse (append j.pc to uses, defPc to j.useDefs[r]) is inlined at its three call sites below
 	-- stamps instead of per-definition tables: chainMark[pc] == defId means pc is on the current fast chain,
 	-- visitMark[pc] == walkId means the current walk already visited pc
-	-- block-level liveness: liveIn[b][r] = r may be read on some path from the start of b before being written
-	local liveIn = {}
-	local duKill, duPreds -- v16k perf_c1 (CB): the liveness pass's kill sets and block predecessors (lazy mode)
-	do
-		-- v16k perf_c1: the least fixpoint of liveIn[b] = gen[b] + (liveIn[s] - kill[b]) over b's successor blocks s, by
-		-- delta propagation: each register added to liveIn[b] (gen first) is pushed once along every edge into b
-		-- (unless the predecessor kills it). Before: round-robin passes over all blocks re-scanning every successor's
-		-- whole set until nothing changed. Same gen / kill, same fixpoint; liveIn is only used for membership.
-		local kill, preds, delta, pending = {}, {}, {}, {}
-		duKill, duPreds = kill, preds
-		for _, b in blockAt do
-			local g, k, d = {}, {}, {}
-			for _, j in b.insns do
-				for _, r in j.reads do
-					if not k[r] and not g[r] then
-						g[r] = true
-						table.insert(d, r)
-					end
-				end
-				for _, r in j.writes do
-					k[r] = true
-				end
-			end
-			kill[b] = k
-			liveIn[b] = g
-			for _, sp in b.insns[#b.insns].succ do
-				local sb = blockAt[sp]
-				if sb then
-					local pl = preds[sb]
-					if not pl then
-						pl = {}
-						preds[sb] = pl
-					end
-					table.insert(pl, b)
-				end
-			end
-			if #d > 0 then
-				delta[b] = d
-				table.insert(pending, b)
-			end
-		end
-		while #pending > 0 do
-			local b = table.remove(pending)
-			local d = delta[b]
-			delta[b] = nil
-			for _, pb in preds[b] or NO_REGS do
-				local li, k = liveIn[pb], kill[pb]
-				local pd = delta[pb]
-				for _, r in d do
-					if not li[r] and not k[r] then
-						li[r] = true
-						if not pd then
-							pd = {}
-							delta[pb] = pd
-							table.insert(pending, pb)
-						end
-						table.insert(pd, r)
-					end
-				end
-			end
-		end
-	end
-	-- v16j perf: in a long block the chain below jumps from one access of its register to the next instead of
-	-- stepping through every instruction (a value that stays live to the end of a long straight-line block -- e.g.
-	-- many locals that are never reassigned -- made the walk quadratic). Only regular blocks qualify: every
-	-- instruction but the last has the next one (at pc + size, same object in p.code) as its only successor, so
-	-- the step-by-step chain passes all of them in order, no liveness check or stamp applies inside the block
-	-- (walkDef only looks at block starts), and only instructions reading / writing the register act.
-	local longPos, longBlockOf, longEv = {}, {}, {}
-	for _, b in blockAt do
-		local ins = b.insns
-		local n = #ins
-		if n >= 16 then
-			local regular = true
-			for t = 1, n - 1 do
-				local x, y = ins[t], ins[t + 1]
-				local s = x.succ
-				if #s ~= 1 or s[1] ~= y.pc or y.pc <= x.pc or code[y.pc] ~= y then
-					regular = false
-					break
-				end
-			end
-			if regular then
-				for t = 1, n do
-					longPos[ins[t]] = t
-					longBlockOf[ins[t]] = b
-				end
-			end
-		end
-	end
-	-- register -> ascending indices of the block's instructions that read or write it (built on first use)
-	function accessesIn(b) -- v16k perf_c1: the local declared before summary
-		local ev = longEv[b]
-		if not ev then
-			ev = {}
-			for t, j in b.insns do
-				for _, r in j.reads do
-					local l = ev[r]
-					if not l then
-						l = {}
-						ev[r] = l
-					end
-					if l[#l] ~= t then
-						table.insert(l, t)
-					end
-				end
-				for _, r in j.writes do
-					local l = ev[r]
-					if not l then
-						l = {}
-						ev[r] = l
-					end
-					if l[#l] ~= t then
-						table.insert(l, t)
-					end
-				end
-			end
-			longEv[b] = ev
-		end
-		return ev
-	end
 	local chainMark, visitMark = {}, {}
 	local defId, walkId = 0, 0
 	local stack = {}
@@ -1868,43 +1908,8 @@ local function computeDefUse(p, knownLeaders, lazyOk)
 			nUses += #uses -- v16k perf_c1 (CB): the use budget (see above)
 		end
 		if nUses > budget then
-			lazy = true
-			for _, b in blockAt do
-				local ins = b.insns
-				local n = #ins
-				for t = 1, n - 1 do
-					local x, y = ins[t], ins[t + 1]
-					local s = x.succ
-					if #s ~= 1 or s[1] ~= y.pc or y.pc <= x.pc or code[y.pc] ~= y then
-						lazy = false
-						break
-					end
-				end
-				if not lazy then
-					break
-				end
-				for _, sp in ins[n].succ do
-					local sb, o = blockAt[sp], code[sp]
-					if (sb and o ~= sb.insns[1]) or (not sb and o and not o.dead) then
-						lazy = false
-						break
-					end
-				end
-				if not lazy then
-					break
-				end
-			end
-			for _, x in insns do
-				local w = x.writes
-				for c = 1, #w do
-					for d = c + 1, #w do
-						if w[c] == w[d] then
-							lazy = false
-						end
-					end
-				end
-			end
-			if lazy then
+			if duAllowsLazy(blockAt, code, insns) then
+				lazy = true
 				break
 			end
 			budget = math.huge
