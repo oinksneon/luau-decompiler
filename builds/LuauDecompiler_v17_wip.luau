@@ -5769,6 +5769,7 @@ do
 		return nil
 	end
 
+	local simp
 	-- v16k fix_k (BI): the rules; `simplify` (the wrapper below) keeps evaluation positions (carrySeq)
 	local function simplifyCore(e, condCtx)
 		local folded = foldCompare(e)
@@ -5776,7 +5777,7 @@ do
 			return K(folded, "boolean")
 		end
 		if e.t == "un" and e.op == "not" then
-			local inner = simplify(e.e, true)
+			local inner = simp(e.e, true)
 			local ct = constTruth(inner)
 			if ct ~= nil then
 				return K(not ct, "boolean")
@@ -5785,32 +5786,32 @@ do
 		end
 		if e.t == "bin" and (e.op == "and" or e.op == "or") then
 			-- the left operand may itself become the result, so it keeps value semantics unless condCtx
-			local l = simplify(e.l, condCtx)
+			local l = simp(e.l, condCtx)
 			local ct = constTruth(l)
 			if ct ~= nil then
 				if e.op == "and" then
 					if ct then
-						return simplify(e.r, condCtx)
+						return simp(e.r, condCtx)
 					end
 					return l
 				end
 				if ct then
 					return l
 				end
-				return simplify(e.r, condCtx)
+				return simp(e.r, condCtx)
 			end
-			return Bin(e.op, l, simplify(e.r, condCtx))
+			return Bin(e.op, l, simp(e.r, condCtx))
 		end
 		if e.t ~= "ife" then
 			return e
 		end
-		local c = simplify(e.c, true)
+		local c = simp(e.c, true)
 		local ct = constTruth(c)
 		if ct ~= nil then
-			return simplify(ct and e.a or e.b, condCtx)
+			return simp(ct and e.a or e.b, condCtx)
 		end
-		local a = simplify(e.a, condCtx)
-		local b = simplify(e.b, condCtx)
+		local a = simp(e.a, condCtx)
+		local b = simp(e.b, condCtx)
 		-- v16k fix_k (BI): the swapped condition keeps the position of a consumed `not` / `~=` value (an __eq comparison
 		-- runs code itself)
 		if c.t == "un" and c.op == "not" then
@@ -5819,10 +5820,10 @@ do
 			c, a, b = carrySeq(c, Bin("==", c.l, c.r)), b, a
 		end
 		if a.t == "ife" and eqExpr(a.b, b) then
-			return simplify(IfE(Bin("and", c, a.c), a.a, b), condCtx)
+			return simp(IfE(Bin("and", c, a.c), a.a, b), condCtx)
 		end
 		if b.t == "ife" and eqExpr(b.a, a) then
-			return simplify(IfE(Bin("or", c, b.c), a, b.b), condCtx)
+			return simp(IfE(Bin("or", c, b.c), a, b.b), condCtx)
 		end
 		if isTrueK(a) and isFalseK(b) then
 			if condCtx or isBoolExpr(c) then
@@ -5851,8 +5852,33 @@ do
 		end
 		return IfE(c, a, b)
 	end
-	simplify = function(e, condCtx)
+	simp = function(e, condCtx)
 		return carrySeq(e, simplifyCore(e, condCtx)) -- v16k fix_k (BI)
+	end
+
+	-- #232: simplifyCore normalizes a surviving if-expression to `==` (Luau compiles `if x ~= nil then A else B` with
+	-- the `== nil` edge taken), so a nil guard prints with its arms reversed. Only the outermost value-context result
+	-- is restored to `x ~= nil` when the nil outcome is a constant and the other a non-constant, non-chained value.
+	-- Nested if-expressions keep `==`, so the and / or / elseif folds above always compare the normalized arms.
+	-- The operands keep their order and the condition keeps its evaluation position (carrySeq)
+	local function preferNilGuard(r)
+		local c, a, b = r.c, r.a, r.b
+		if c.t ~= "bin" or c.op ~= "==" or a.t ~= "k" or b.t == "k" or b.t == "ife" or eqExpr(a, b) then
+			return r
+		end
+		local l, rr = c.l, c.r
+		local lNil, rNil = l.t == "k" and l.kind == "nil", rr.t == "k" and rr.kind == "nil"
+		if not ((lNil and rr.t ~= "k") or (rNil and l.t ~= "k")) then
+			return r
+		end
+		return carrySeq(r, IfE(carrySeq(c, Bin("~=", l, rr)), b, a))
+	end
+	simplify = function(e, condCtx)
+		local r = simp(e, condCtx)
+		if not condCtx and r.t == "ife" then
+			return preferNilGuard(r)
+		end
+		return r
 	end
 end
 

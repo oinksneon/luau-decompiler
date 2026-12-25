@@ -10787,15 +10787,6 @@ local function mk()
 end
 print(mk())
 
---== RD_survey_SV19_if_expression_keeps_condition
--- survey IFEXPR_swapped: `if id ~= nil then A else B` prints as `if id == nil then B else A`
---@ configs: O0g2 O1g2
---@ present: if id ~= nil then "T<" .. tostring(id) .. ">" else "T"
-local function tag(id)
-	return if id ~= nil then "T<" .. tostring(id) .. ">" else "T"
-end
-print(tag(5), tag(nil))
-
 --== BT_R5_131026
 -- fuzz_r5 seed 131026 (#8); main triage 50682972774, reduction 50675849115.
 -- Same-level triage 50701835922: normal/roblox/forced O1g1 O1g2 O2g1 O2g2.

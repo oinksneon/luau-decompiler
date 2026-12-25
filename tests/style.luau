@@ -2198,6 +2198,75 @@ local function g(x)
 end
 print(g(2), g(0))
 
+--== RD_survey_SV19_if_expression_keeps_condition
+-- survey IFEXPR_swapped: `if id ~= nil then A else B` printed as `if id == nil then B else A` (#232). Luau compiles
+-- the guard with the `== nil` edge taken; a surviving value if-expression whose nil outcome is a constant keeps `~=`.
+-- O1/O2 compile `tag` to statements (see RD232_SV19_statement_form_keeps_guard)
+--@ configs: O0g2
+--@ present: return if id ~= nil then "T<" .. tostring(id) .. ">" else "T"
+--@ absent: if id == nil
+local function tag(id)
+	return if id ~= nil then "T<" .. tostring(id) .. ">" else "T"
+end
+print(tag(5), tag(nil))
+
+--== RD232_SV19_statement_form_keeps_guard
+-- #232: optimized levels print SV19 as an early-return statement that already keeps the source guard
+--@ configs: O1g2 O2g2
+--@ present: if id ~= nil then
+--@ absent: if id == nil
+local function tag(id)
+	return if id ~= nil then "T<" .. tostring(id) .. ">" else "T"
+end
+print(tag(5), tag(nil))
+
+--== RD232_left_nil_operand_keeps_order
+-- #232: the restored guard keeps the operand order (`nil ~= id`, never `id ~= nil`)
+--@ configs: O0g2
+--@ present: return if nil ~= id then "T<" .. tostring(id) .. ">" else "T"
+local function tag(id)
+	return if nil ~= id then "T<" .. tostring(id) .. ">" else "T"
+end
+print(tag(5), tag(nil))
+
+--== RD232_both_literal_arms_stay_eq
+-- #232 control: both outcomes constant -> no preference, the normalized `==` form stays
+--@ configs: O0g2
+--@ present: return if id == nil then "none" else "some"
+local function tag(id)
+	return if id == nil then "none" else "some"
+end
+print(tag(5), tag(nil))
+
+--== RD232_non_nil_comparison_stays_eq
+-- #232 control: only nil guards are restored; `== 0` keeps its polarity
+--@ configs: O0g2
+--@ present: return if id == 0 then "zero" else tostring(id)
+--@ absent: id ~= 0
+local function tag(id)
+	return if id == 0 then "zero" else tostring(id)
+end
+print(tag(0), tag(3))
+
+--== RD232_elseif_chain_stays_eq
+-- #232 control: a chained else arm keeps the `==` head so the chain prints as elseif
+--@ configs: O0g2
+--@ present: return if id == nil then "none" elseif k then tostring(id) .. "!" else tostring(id)
+local function tag(id, k)
+	return if id == nil then "none" elseif k then tostring(id) .. "!" else tostring(id)
+end
+print(tag(nil, 1), tag(2, true), tag(3, false))
+
+--== RD232_nested_guards_still_fold
+-- #232 control: inner guards keep the normalized arms, so the two nil guards still fold into one `or` test
+--@ configs: O0g2
+--@ present: local t = if id == nil or w == nil then 1 else w .. id
+local function tag(id, w)
+	local t = if id ~= nil then (if w ~= nil then w .. id else 1) else 1
+	return t
+end
+print(tag("a", "b"), tag("a", nil), tag(nil, "b"))
+
 --== S021_SB02_vector_string_arithmetic_is_guarded
 -- BX: a printed string operand (O2 inlined the call) -> the site keeps its order through a cast
 --@ configs: O2g0 O2g1 O2g2
