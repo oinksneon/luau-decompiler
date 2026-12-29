@@ -802,3 +802,995 @@ local function use(x, g, ...)
 end
 print(use(6, function(fn, ...) return fn(), ... end, 8, 9))
 return use
+
+--== BQ192_NEG_TW_WRAPPER2
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	return weight(t) == -2
+end
+local function use(x)
+	print("check")
+	local q = isLight(x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_TW_PURE_IF
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	return weight(t)
+end
+local function use(x)
+	print("check")
+	if isLight(x) then
+		return 1
+	end
+	return 0
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_TW_PURE_WRAPPER
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	return weight(t)
+end
+local function use(x)
+	local q = isLight(x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_W_NE
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t) return weight(t) ~= -2 end
+local function use(x)
+	print("check")
+	local q = isLight(x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __index = note, __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_W_TRACEBACK
+local log = {}
+local function note()
+	table.insert(log, select(2, string.gsub(debug.traceback(), "\n", "")))
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t) return weight(t) == -2 end
+local function use(x)
+	print("check")
+	local q = isLight(x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __index = note, __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_TW_WRAPPER_FOLDED
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t, loud)
+	if loud then
+		print("checking")
+	end
+	return weight(t) == -2
+end
+local function use(x)
+	local q = isLight(x, false)
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_TW_WRAPPER_FOLDED_IF
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function measure(t, loud)
+	if loud then
+		print("checking")
+	end
+	return weight(t)
+end
+local function use(x)
+	if measure(x, false) then
+		return "heavy"
+	end
+	return "none"
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_THR_20
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	w += 1
+	w += 1
+	w += 1
+	w += 1
+	w += 1
+	w += 1
+	w += 1
+	w += 1
+	return w - 6
+end
+local function isLight(t, p, q, r, s)
+	return weight(t) == -2
+end
+local function use(x, y)
+	local s = y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	s += y
+	local q = isLight(x, 1, 2, 3, 4)
+	return q, s
+end
+local function outer(x, y)
+	local a, b = use(x, y)
+	return a, b
+end
+print(pcall(outer, setmetatable({}, { __mul = note }), 1))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_OPEN_ARGS_OWN_LINE
+local function keep(v)
+	local w = v * 2
+	return w + 1
+end
+local function use(x, g)
+	local p = keep(x)
+	local q = keep(x)
+	return p, q, (g
+	)(function() return x end)
+end
+local cb = function(fn) return fn(), 8, 9 end
+print(use(6, cb))
+return use
+
+--== BQ192_APPLY_WEIGHT
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function apply(g, x)
+	local r = g(x)
+	return r
+end
+local function use(x)
+	print("check")
+	local q = apply(weight, x)
+	return q
+end
+print(pcall(use, 4), pcall(use, -1))
+return use
+
+--== BQ192_SIBLING_CALLERS
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function f1(x)
+	local a = weight(x)
+	return a + 1
+end
+local function f2(x)
+	local b = weight(x)
+	return b + 2
+end
+print(pcall(f1, 5), pcall(f2, 5))
+return f1, f2
+
+--== BQ192_USE_AND_MAIN_CALLERS
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	local a = weight(x)
+	return a + 1
+end
+local x = ...
+local b = weight(x or 5)
+print(pcall(use, 5), b)
+return use, b
+
+--== BQ192_UNRELATED_RECURSIVE
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function fact(n)
+	if n <= 1 then return 1 end
+	return n * fact(n - 1)
+end
+local function use(x)
+	local a = weight(x)
+	return a + 1
+end
+print(pcall(fact, 4), pcall(use, 5))
+return fact, use
+
+--== BQ192_UNRELATED_LOCAL_UPVAL
+local floor = math.floor
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function rnd(x)
+	return floor(x + 0.5)
+end
+local function use(x)
+	local a = weight(x)
+	return a + 1
+end
+print(pcall(rnd, 2.6), pcall(use, 5))
+return rnd, use
+
+--== BQ192_UNRELATED_BOOL_ARG
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function show(a)
+	print("v", a == 1)
+end
+local function use(x)
+	local a = weight(x)
+	return a + 1
+end
+print(pcall(show, 1), pcall(use, 5))
+return show, use
+
+--== BQ192_UNRELATED_ZERO_ARG_CB
+local cb = ...
+local function unrelated()
+	return cb()
+end
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	local q = weight(x) == -2
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use, unrelated
+
+--== BQ192_TW_DIRECT_CONTROL
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	local q = weight(x) == -2
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_TAIL_DISCARD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	if weight(t) == -2 then return 1 end
+	return 0
+end
+local function use(x)
+	print("check")
+	isLight(x)
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_IF_TAIL_DISCARD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	if weight(t) == -2 then return 1 end
+	return 0
+end
+local function use(x)
+	print("check")
+	if x then isLight(x) end
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_SWALLOWED_MOVE
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function gate(t)
+	local q = weight(t)
+	return q
+end
+local function use(x)
+	local y = gate(x)
+	return y
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_HO_PARAM_WRAPPER
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function apply(fn, t)
+	return fn(t) == -2
+end
+local function use(x)
+	print("check")
+	local function weight(v)
+		local w = v * 2
+		return w - 6
+	end
+	local q = apply(weight, x)
+	return q, weight
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_APPLY_WEIGHT_FRAMES
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v, ...)
+	local w = v * 2
+	return w - 6
+end
+local function apply(g, x)
+	local r = g(x)
+	return r
+end
+local function use(x)
+	print("check")
+	local q = apply(weight, x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_APPLY_WEIGHT_UNRELATED_PARAM
+local function unrelated(fn, a, b)
+	return fn(a, b)
+end
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v, ...)
+	local w = v * 2
+	return w - 6
+end
+local function apply(g, x)
+	local r = g(x)
+	return r
+end
+local function use(x)
+	print("check")
+	local q = apply(weight, x)
+	return q
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use, unrelated
+
+--== BQ192_NOOP_SAME_LINE_RETURN
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	local M = {}
+	local y = weight(x)
+	if y then
+		function M.noop() end return end
+	return 0
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NOOP_CMP_SAME_LINE_RETURN
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	local M = {}
+	local y = weight(x)
+	if y then
+		function M.noop(a) return a == 1 end return end
+	return 0
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_EACH_HELPER
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function each(list, fn)
+	for _, v in list do fn(v) end
+end
+local function use(x)
+	local a = weight(x)
+	local b = weight(a)
+	return a + b
+end
+print(pcall(use, 5))
+return use, each
+
+--== BQ192_SIBLING_TAIL_ACCESSORS
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function total(t)
+	return weight(t.a)
+end
+local function other(t)
+	return weight(t.b)
+end
+print(pcall(total, { a = 5 }), pcall(other, { b = 7 }))
+return total, other
+
+--== BQ192_NESTED_HELPER_CHAIN
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function helper(x, n)
+	print("h", n)
+	local a = weight(x)
+	local s = a
+	for i = 1, n do
+		s = s + i * 2 - 1
+	end
+	for j = 1, n do
+		s = s - j + 3
+	end
+	if s > 50 then
+		s = s - 10
+	elseif s < -50 then
+		s = s + 10
+	end
+	return s
+end
+local function use(x, n)
+	local a = weight(x)
+	local r = helper(a, n)
+	local t = helper(r, n)
+	return r + t
+end
+print(pcall(use, 5, 3))
+return use, helper
+
+--== BQ192_NEG_TAIL_DISCARD_RETVAL
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t)
+	if weight(t) == -2 then return 1 end
+	return 0
+end
+local function use(x)
+	print("check")
+	isLight(x)
+	return x
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_AND_DISCARD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t, n)
+	local a = weight(t)
+	return n and a
+end
+local function use(x)
+	print("check")
+	isLight(x, false)
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_OR_DISCARD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function isLight(t, n)
+	local a = weight(t)
+	return n or a
+end
+local function use(x)
+	print("check")
+	isLight(x, -2)
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_FASTCALL_ABS
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function w(t, n)
+	local k = math.abs(n)
+	return weight(t) == -k
+end
+local function use(x)
+	print("check")
+	if w(x, -2) then return 1 end
+	return 0
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_FASTCALL_MAX
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function w(t, k)
+	local m = math.max(k, 1)
+	return weight(t)
+end
+local function use(x)
+	print("check")
+	return (w(x, 1))
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_HO_PARAM_OMITTED_ARG
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function apply(fn, t)
+	return fn(t) == -2
+end
+local function use(x)
+	print("check")
+	local function weight(v, opt)
+		local w = v * 2
+		return w - 6
+	end
+	local q = apply(weight, x)
+	return q, weight
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_PARAM_CALL_PREFIX
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function w(t, n)
+	n()
+	return weight(t) == -2
+end
+local function use(x)
+	print("check")
+	local function empty() end
+	local q = w(x, empty)
+	return q, empty
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_PARAM_CALL_POST
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function w(t, n)
+	local a = weight(t)
+	n()
+end
+local function use(x)
+	print("check")
+	local function empty() end
+	w(x, empty)
+	return empty
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_LOCAL_CALL_PREFIX_FOLD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function h(flag)
+	if flag then
+		local a = 1 + 2 + 3
+		local b = a * 4 * 5
+		local c = b - 6 - 7
+		local d = c + 8 + 9
+		local e = d * 10
+		local f = e + 11
+		local g = f + 12
+		print(g)
+	end
+end
+local function w(t, flag)
+	h(flag)
+	return weight(t) == -2
+end
+local function use(x)
+	print("check")
+	return w(x, false)
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_HO_PARAM_LOCAL_ALIAS
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function apply(fn, t)
+	return fn(t) == -2
+end
+local function use(x)
+	print("check")
+	local f = weight
+	return apply(f, x), f
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_SETUPVAL_SELF_ASSIGN
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	print("check")
+	local y = 0
+	local function w(t)
+		y = y
+		return weight(t) == -2
+	end
+	local a = w(x)
+	return a, w
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_SETUPVAL_POST_DISCARD
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function use(x)
+	print("check")
+	local y = 0
+	local function w(t)
+		local a = weight(t)
+		y = y
+	end
+	w(x)
+	return w
+end
+print(pcall(use, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_TAIL_DISCARD_RETLOAD_BRANCH
+local D = {}
+function D.p(x) local n = 1 while debug.info(n, "f") do n += 1 end print(x, n) end
+local function F(v) local w = v * 2 D.p(w + 1) end
+local function W(c) if c then F(1) else F(2) end return 1 end
+local function use(c) W(c) end
+local T = {use}
+T[1](true)
+T[1](false)
+return W, F
+
+--== BQ192_NEG_TAIL_DISCARD_RETLOAD_WRAPPER
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function W(t, c)
+	if c then
+		local _ = weight(t)
+	else
+		local _ = weight(t)
+	end
+	return 1
+end
+local function use(x, c, y)
+	print("check")
+	W(x, c)
+	return y
+end
+print(pcall(use, setmetatable({}, { __mul = note }), true, 9))
+print(pcall(use, setmetatable({}, { __mul = note }), false, 9))
+print(table.concat(log, ","))
+return use
+
+--== BQ192_NEG_HO_PARAM_LOOP_ALIAS
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function apply(fn, t)
+	return fn(t) == -2
+end
+local function outer(t)
+	local out = {}
+	for i, v in ipairs(t) do
+		local f = weight
+		local function use(x)
+			print("check")
+			local g = f
+			return apply(g, x or v), g
+		end
+		out[i] = use
+	end
+	return out
+end
+local xs = outer({ setmetatable({}, { __mul = note }) })
+print(pcall(xs[1], false))
+print(table.concat(log, ","))
+return xs
+
+--== BQ192_NEG_HO_PARAM_REUSED_REG_ALIAS
+local log = {}
+local function note()
+	local d = 0 while debug.info(d + 1, "f") do d += 1 end table.insert(log, d)
+	return 4
+end
+local function weight(v)
+	local w = v * 2
+	return w - 6
+end
+local function apply(fn, t)
+	return fn(t) == -2
+end
+local function outer()
+	local u
+	do
+		local tmp = setmetatable({}, {})
+		print(type(tmp))
+	end
+	do
+		local f = weight
+		local function use(x)
+			print("check")
+			local g = f
+			return apply(g, x), g
+		end
+		u = use
+	end
+	local tmp2 = setmetatable({}, {})
+	return u, type(tmp2)
+end
+local u = outer()
+print(pcall(u, setmetatable({}, { __mul = note })))
+print(table.concat(log, ","))
+return u

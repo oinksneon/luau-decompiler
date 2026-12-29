@@ -23259,8 +23259,8 @@ local function bqMayStore(F, family)
 	return may[family] or may.call or false
 end
 
--- The store, CALL or SETLIST j that consumes the closure value held in one of the `held` registers.
-local function bqConsumes(F, j, held)
+-- The store, CALL, SETLIST, or direct RETURN j that consumes the closure value held in one of the `held` registers.
+local function bqConsumes(p, F, j, held)
 	if BQ_STORE[j.op] then
 		-- A copy can read a closure held in a local through an aliased argument or upvalue, but only to store it with
 		-- one of F's own stores (or one of a callee's, inlined).
@@ -23276,13 +23276,25 @@ local function bqConsumes(F, j, held)
 				return true
 			end
 		end
+	elseif j.op == OP.RETURN and j.b >= 2 then
+		-- Returning the just-created closure directly (e.g. `local function noop(...) ... end return noop`) cannot be
+		-- a foldJumps copy of F's early return unless followed immediately by an identical RETURN on the same line.
+		local nx = p.origCode[j.pc + j.size]
+		if nx and nx.op == OP.RETURN and p.lines[nx.pc] == p.lines[j.pc] and nx.a == j.a and nx.b == j.b then
+			return false
+		end
+		for r in held do
+			if r >= j.a and r < j.a + j.b - 1 then
+				return true
+			end
+		end
 	end
 	return false
 end
 
 -- The pcs of p that build or store F's closure, by data flow from each creation: the NEWCLOSURE / DUPCLOSURE, its
--- CAPTUREs, MOVEs of the closure value, and the store, CALL or SETLIST right after them that consumes it, with no jump
--- into the sequence. None of these can be inlined code of F:
+-- CAPTUREs, MOVEs of the closure value, and the store, CALL, SETLIST or direct RETURN right after them that consumes
+-- it, with no jump into the sequence. None of these can be inlined code of F:
 -- - A copy runs F's body, which creates neither F nor its captures.
 -- - A CALL or SETLIST consumes a frame or table made before the closure. A copy makes its own after the creation, so
 --   a load would come between.
@@ -23321,7 +23333,7 @@ function bqClosureFlow(p, F)
 				elseif j.op == OP.MOVE and held[j.b] then
 					flow[q], held[j.a] = true, true
 				else
-					flow[q] = bqConsumes(F, j, held) or nil
+					flow[q] = bqConsumes(p, F, j, held) or nil
 					break
 				end
 				q += j.size
@@ -23330,6 +23342,607 @@ function bqClosureFlow(p, F)
 	end
 	cache[F.id] = flow
 	return flow
+end
+
+local BQ_EARLY_RET_LOAD = {
+	[OP.LOADK] = true, [OP.LOADKX] = true, [OP.LOADN] = true, [OP.LOADB] = true, [OP.LOADNIL] = true,
+	[OP.MOVE] = true, [OP.GETUPVAL] = true, [OP.GETIMPORT] = true,
+}
+-- Pure non-jumping value-producing ops that can evaluate an independent RHS expression (e.g. `(b and 8)`, `#b`,
+-- `b * 2`) between a parameter CALL and a mandatory consumer (`ADD`, etc.) without clobbering `tracked`.
+local BQ_POST_STEP_OP = {
+	[OP.LOADK] = true, [OP.LOADKX] = true, [OP.LOADN] = true, [OP.LOADB] = true, [OP.LOADNIL] = true,
+	[OP.MOVE] = true, [OP.GETUPVAL] = true, [OP.GETIMPORT] = true,
+	[OP.AND] = true, [OP.OR] = true, [OP.ANDK] = true, [OP.ORK] = true,
+	[OP.NOT] = true, [OP.MINUS] = true, [OP.LENGTH] = true,
+	[OP.ADD] = true, [OP.SUB] = true, [OP.MUL] = true, [OP.DIV] = true, [OP.MOD] = true, [OP.POW] = true,
+	[OP.IDIV] = true, [OP.ADDK] = true, [OP.SUBK] = true, [OP.MULK] = true, [OP.DIVK] = true, [OP.MODK] = true,
+	[OP.POWK] = true, [OP.IDIVK] = true, [OP.SUBRK] = true, [OP.DIVRK] = true, [OP.CONCAT] = true,
+}
+local BQ_FASTCALL_OP = {
+	[OP.FASTCALL] = true, [OP.FASTCALL1] = true, [OP.FASTCALL2] = true, [OP.FASTCALL2K] = true, [OP.FASTCALL3] = true,
+}
+-- Origins that load a provably non-inlinable callee (never a formal parameter, local closure, or upvalue).
+local BQ_NON_INLINE_CALLEE_OP = {
+	[OP.GETIMPORT] = true, [OP.GETGLOBAL] = true, [OP.GETTABLE] = true,
+	[OP.GETTABLEKS] = true, [OP.GETTABLEN] = true, [OP.NAMECALL] = true,
+}
+-- Uneliminable straight-line ops on W's own line (excluding CALL, which is only forced when its callee
+-- register originates from BQ_NON_INLINE_CALLEE_OP and is not a FASTCALL* builtin fallback; SETUPVAL is
+-- excluded because assigning an upvalue to itself vanishes when W is inlined into the owner of that local).
+local BQ_FORCED_SIDE_OP = {
+	[OP.SETTABLE] = true, [OP.SETTABLEKS] = true, [OP.SETTABLEN] = true,
+	[OP.SETGLOBAL] = true, [OP.NEWTABLE] = true, [OP.DUPTABLE] = true,
+	[OP.GETTABLE] = true, [OP.GETTABLEKS] = true, [OP.GETTABLEN] = true,
+	[OP.FORGPREP] = true, [OP.FORGPREP_INEXT] = true, [OP.FORGPREP_NEXT] = true,
+}
+-- Post-site ops reading the non-constant site.target that cannot be short-circuited or constant-folded away.
+-- AND/OR/ANDK/ORK are excluded because a constant LHS can discard the tracked RHS operand when results are unused.
+local BQ_FORCED_USE_OP = {
+	[OP.ADD] = true, [OP.SUB] = true, [OP.MUL] = true, [OP.DIV] = true, [OP.MOD] = true, [OP.POW] = true,
+	[OP.IDIV] = true, [OP.ADDK] = true, [OP.SUBK] = true, [OP.MULK] = true, [OP.DIVK] = true, [OP.MODK] = true,
+	[OP.POWK] = true, [OP.IDIVK] = true, [OP.SUBRK] = true, [OP.DIVRK] = true, [OP.CONCAT] = true,
+	[OP.NOT] = true, [OP.MINUS] = true, [OP.LENGTH] = true,
+	[OP.GETTABLE] = true, [OP.GETTABLEKS] = true, [OP.GETTABLEN] = true,
+}
+for op in COND_JUMPS do
+	BQ_FORCED_USE_OP[op] = true
+end
+
+-- Map of fallback CALL pcs paired with a preceding FASTCALL* in p.origCode (cached per proto).
+local function bqFastcallCalls(p)
+	local set = p.bqFastcallCalls
+	if not set then
+		set = {}
+		for fpc, j in p.origCode do
+			if BQ_FASTCALL_OP[j.op] then
+				local target = p.origCode[fpc + 1 + j.c]
+				if target and target.op == OP.CALL then
+					set[target.pc] = true
+				end
+			end
+		end
+		p.bqFastcallCalls = set
+	end
+	return set
+end
+
+-- First pc in W's straight-line entry prefix (before any jump/return/join target) carrying an uneliminable
+-- W-owned side op (never a FASTCALL* builtin fallback CALL, nor a CALL to a formal/upvalue/local closure),
+-- or nil. Computed once per wrapper proto (O(n)).
+local function bqFirstForcedPrefixPc(chunk, W)
+	local fastCalls = bqFastcallCalls(W)
+	local nonInline = {} -- registers proven to hold a non-inlinable callee in this straight-line prefix
+	local pc = 0
+	while pc < W.sizecode do
+		local j = W.origCode[pc]
+		if not j or (pc > 0 and bqJumpsInto(W, pc, 0, 0)) then
+			break
+		end
+		local op = j.op
+		local line = W.lines[pc]
+		if line ~= nil and chunk.inlineOwnLine(W, line)
+			and (BQ_FORCED_SIDE_OP[op] or (op == OP.CALL and not fastCalls[pc] and nonInline[j.a])) then
+			return pc
+		end
+		if jumpTarget(j) ~= nil or op == OP.RETURN then
+			break
+		end
+		local nextNonInline = if BQ_NON_INLINE_CALLEE_OP[op] then true
+			elseif op == OP.MOVE then nonInline[j.b]
+			else nil
+		local lo, hi = writeRange(j)
+		if lo then
+			for r = lo, hi do
+				nonInline[r] = nil
+			end
+			if nextNonInline then
+				nonInline[j.a] = true
+			end
+		end
+		pc += j.size
+	end
+	return nil
+end
+
+-- True iff owner has an early exit on line in owner.origCode (a non-final RETURN, or a jump whose target
+-- reaches a RETURN through unconditional jumps — excluding Boolean LOADB materialization), so a non-final
+-- foldJumps RETURN on line inside a caller could have originated from inlining owner.
+-- Note (final-RETURN line): if an else-branch specializes directly to owner's final RETURN, any observable
+-- wrapper work is already caught by Pass 1's regular line-ownership check and Pass 2's wrapper guard.
+local function bqHasEarlyExitAtLine(owner, line)
+	local lines = owner.bqEarlyExitLines
+	if not lines then
+		lines = {}
+		local function reachesReturn(startPc)
+			local cur = startPc
+			for _ = 1, 8 do
+				local ins = owner.origCode[cur]
+				if not ins then
+					return true -- corrupt target: fail closed
+				end
+				if ins.op == OP.RETURN then
+					return true
+				elseif ins.op == OP.JUMP or ins.op == OP.JUMPX or ins.op == OP.JUMPBACK then
+					local nx = jumpTarget(ins)
+					if not nx then
+						return true
+					end
+					cur = nx
+				else
+					return false
+				end
+			end
+			return true
+		end
+		for pc, j in owner.origCode do
+			if j.op == OP.RETURN and pc < owner.sizecode - 1 then
+				local l = owner.lines[pc]
+				if l then
+					lines[l] = true
+				end
+			elseif j.op ~= OP.LOADB then
+				local tgt = jumpTarget(j)
+				if tgt ~= nil and reachesReturn(tgt) then
+					local l = owner.lines[pc]
+					if l then
+						lines[l] = true
+					end
+				end
+			end
+		end
+		owner.bqEarlyExitLines = lines
+	end
+	return lines[line] == true
+end
+
+-- True iff proto F could be bound to an inlineable local function (or unmaterialized IIFE) in its parent.
+-- If every creation of F immediately stores into a global/table field on F.linedefined and the very next
+-- instruction either overwrites that register without reading it or immediately executes a RETURN that does
+-- not read that register (e.g. `if q then function M.noop(...) ... end return end`), F is a non-local
+-- definition (never inlined by Luau).
+local function bqMayBeLocalClosure(F, parents)
+	local pars = parents[F.id]
+	if not pars or #pars ~= 1 then
+		return true
+	end
+	local par = pars[1]
+	local sites = bqCreationPc(par, F)
+	if not sites or #sites == 0 then
+		return true -- unmaterialized IIFE (closure creation dropped by O2)
+	end
+	for _, cpc in sites do
+		local c = par.origCode[cpc]
+		if not c or par.lines[cpc] ~= F.linedefined then
+			return true
+		end
+		local reg, q = c.a, cpc + c.size
+		while q < par.sizecode and par.origCode[q] and par.origCode[q].op == OP.CAPTURE do
+			q += 1
+		end
+		local st = par.origCode[q]
+		if not st or par.lines[q] ~= F.linedefined or st.a ~= reg or bqJumpsInto(par, q, cpc, q)
+			or not (st.op == OP.SETGLOBAL or st.op == OP.SETTABLEKS or st.op == OP.SETTABLE or st.op == OP.SETTABLEN)
+			or bqMayStore(F, BQ_STORE[st.op]) then
+			return true
+		end
+		local nxPc = q + st.size
+		local nx = par.origCode[nxPc]
+		if not nx or bqJumpsInto(par, nxPc, 0, 0) or (nx.op == OP.CAPTURE and nx.a ~= 2 and nx.b == reg) then
+			return true
+		end
+		if nx.op == OP.RETURN then
+			local nx2 = par.origCode[nxPc + nx.size]
+			if nx2 and nx2.op == OP.RETURN and par.lines[nx2.pc] == par.lines[nxPc]
+				and nx2.a == nx.a and nx2.b == nx.b then
+				return true -- identical back-to-back same-line RETURNs can come from foldJumps of an inlined copy
+			end
+			if nx.b == 0 and reg >= nx.a then
+				return true
+			end
+			if nx.b >= 2 and reg >= nx.a and reg < nx.a + nx.b - 1 then
+				return true
+			end
+			continue
+		end
+		local rds = readsWrites(nx)
+		for _, r in rds do
+			if r == reg then
+				return true
+			end
+		end
+		local lo, hi = writeRange(nx)
+		if not lo or reg < lo or reg > hi then
+			return true
+		end
+	end
+	return false
+end
+
+-- True iff a parameter-driven CALL at callPc in W is guaranteed to leave an unexempted Pass-1 gap in any
+-- caller where the parameter call was inlined and restored as a site:
+--   - a straight-line uneliminable W-owned side op (store/table/read/FORGPREP, or non-FASTCALL CALL to a
+--     straight-line non-inlinable callee such as GETIMPORT print) after callPc; OR
+--   - a straight-line non-short-circuiting consumer of the call result (callIns.a when callIns.c >= 2) that
+--     either is NOT in COND_JUMPS (so bqInlineTail can never exempt it even if it inherits the callee's line)
+--     or sits on a distinct W-owned line (line ~= callLine, so it keeps W's own line and is never T-exempted).
+local function bqParamCallForcesLine(chunk, W, callPc, callIns, fastCalls, budget)
+	local callLine = W.lines and W.lines[callPc]
+	local tracked, nonInline = {}, {}
+	if callIns.c >= 2 then
+		tracked[callIns.a] = true
+	end
+	local q = callPc + callIns.size
+	while q < W.sizecode do
+		budget[1] -= 1
+		if budget[1] < 0 then
+			return false -- per-wrapper budget exhausted: fail closed conservatively
+		end
+		local j = W.origCode[q]
+		if not j or j.op == OP.RETURN or bqJumpsInto(W, q, 0, 0) then
+			break
+		end
+		local op = j.op
+		local line = W.lines and W.lines[q]
+		local own = line ~= nil and chunk.inlineOwnLine(W, line)
+		if own and (BQ_FORCED_SIDE_OP[op] or (op == OP.CALL and not fastCalls[q] and nonInline[j.a])) then
+			return true
+		end
+		if own and BQ_FORCED_USE_OP[op] and (not COND_JUMPS[op] or (callLine ~= nil and line ~= callLine)) then
+			local valid = true
+			if COND_JUMPS[op] then
+				local jt = jumpTarget(j)
+				valid = jt ~= nil and jt >= 0 and jt < W.sizecode and W.origCode[jt] ~= nil
+			end
+			if valid then
+				local rds = readsWrites(j)
+				for _, r in rds do
+					if tracked[r] then
+						return true
+					end
+				end
+			end
+		end
+		if jumpTarget(j) ~= nil or not BQ_POST_STEP_OP[op] or (op == OP.LOADB and j.c ~= 0) then
+			break
+		end
+		local copied = op == OP.MOVE and tracked[j.b]
+		local nextNonInline = if BQ_NON_INLINE_CALLEE_OP[op] then true
+			elseif op == OP.MOVE then nonInline[j.b]
+			else nil
+		local lo, hi = writeRange(j)
+		if lo then
+			for r = lo, hi do
+				tracked[r] = nil
+				nonInline[r] = nil
+			end
+			if copied then
+				tracked[j.a] = true
+			end
+			if nextNonInline then
+				nonInline[j.a] = true
+			end
+		end
+		q += j.size
+	end
+	return false
+end
+
+-- Returns the maximum argument count (0..math.huge) of any CALL in W whose callee register can hold one of
+-- W's formal parameters (0 .. W.numparams - 1) and is not forced to leave a Pass-1 gap by either an uneliminable
+-- W-owned entry prefix op or mandatory straight-line post-call work; returns nil if W has no such CALL.
+local function bqParamCallMaxArgs(chunk, W, prefixPc, fastCalls, budget)
+	local np = W.numparams
+	if np <= 0 then
+		return nil
+	end
+	local ever, hasCall, changed = {}, false, true
+	for r = 0, np - 1 do
+		ever[r] = true
+	end
+	while changed do
+		changed = false
+		local pc = 0
+		while pc < W.sizecode do
+			local j = W.origCode[pc]
+			if not j then
+				return math.huge
+			end
+			local op = j.op
+			if op == OP.CALL then
+				hasCall = true
+			elseif op == OP.MOVE or op == OP.ANDK or op == OP.ORK then
+				if ever[j.b] and not ever[j.a] then
+					ever[j.a], changed = true, true
+				end
+			elseif op == OP.AND or op == OP.OR then
+				if (ever[j.b] or ever[j.c]) and not ever[j.a] then
+					ever[j.a], changed = true, true
+				end
+			end
+			pc += j.size
+		end
+		if not hasCall then
+			return nil
+		end
+	end
+	local candidate = false
+	for pc, j in W.origCode do
+		if j.op == OP.CALL and ever[j.a] and not (prefixPc and prefixPc < pc) then
+			candidate = true
+			break
+		end
+	end
+	if not candidate then
+		return nil
+	end
+	-- Refine flow-sensitively across basic blocks so register reuse (e.g. local y = x; print(1)) is not flagged.
+	local leaders = { [0] = true }
+	local pc = 0
+	while pc < W.sizecode do
+		local j = W.origCode[pc]
+		if not j then
+			return math.huge
+		end
+		local t = jumpTarget(j)
+		if t then
+			if not W.origCode[t] then
+				return math.huge
+			end
+			leaders[t] = true
+			local nx = pc + j.size
+			if nx < W.sizecode then
+				leaders[nx] = true
+			end
+		elseif j.op == OP.RETURN then
+			local nx = pc + j.size
+			if nx < W.sizecode then
+				leaders[nx] = true
+			end
+		end
+		pc += j.size
+	end
+	local inState, work, wn, maxArgs, checkedCall = {}, { 0 }, 1, nil, {}
+	local entry = {}
+	for r = 0, np - 1 do
+		entry[r] = true
+	end
+	inState[0] = entry
+	while wn > 0 do
+		local bpc = work[wn]
+		wn -= 1
+		local st = table.clone(inState[bpc])
+		local cur = bpc
+		while cur < W.sizecode do
+			local j = W.origCode[cur]
+			if not j then
+				return math.huge
+			end
+			local op = j.op
+			if op == OP.CALL and st[j.a] and not (prefixPc and prefixPc < cur) then
+				local forced = checkedCall[cur]
+				if forced == nil then
+					forced = bqParamCallForcesLine(chunk, W, cur, j, fastCalls, budget)
+					checkedCall[cur] = forced
+				end
+				if not forced then
+					local nargs = if j.b == 0 then math.huge else j.b - 1
+					if not maxArgs or nargs > maxArgs then
+						maxArgs = nargs
+					end
+					if maxArgs == math.huge then
+						return math.huge
+					end
+				end
+			end
+			local nextVal = nil
+			if op == OP.MOVE or op == OP.ANDK or op == OP.ORK then
+				nextVal = st[j.b]
+			elseif op == OP.AND or op == OP.OR then
+				nextVal = st[j.b] or st[j.c]
+			end
+			local lo, hi = writeRange(j)
+			if lo then
+				for r = lo, hi do
+					st[r] = nil
+				end
+				if nextVal then
+					st[j.a] = true
+				end
+			end
+			local t = jumpTarget(j)
+			local nx = cur + j.size
+			local ends = t ~= nil or op == OP.RETURN or (nx < W.sizecode and leaders[nx])
+			if ends then
+				local function feed(target)
+					if not target or target < 0 or target >= W.sizecode then
+						return
+					end
+					local dst = inState[target]
+					if not dst then
+						inState[target] = table.clone(st)
+						wn += 1
+						work[wn] = target
+					else
+						local grew = false
+						for r in st do
+							if not dst[r] then
+								dst[r], grew = true, true
+							end
+						end
+						if grew then
+							wn += 1
+							work[wn] = target
+						end
+					end
+				end
+				if t then
+					feed(t)
+				end
+				if op ~= OP.JUMP and op ~= OP.JUMPX and op ~= OP.JUMPBACK and op ~= OP.RETURN and nx < W.sizecode then
+					feed(nx)
+				end
+				break
+			end
+			cur = nx
+		end
+	end
+	return maxArgs
+end
+
+-- True iff restored site ws in W is guaranteed to leave at least one W-owned instruction in any inlined copy
+-- where ws itself is not constant-folded away (even when W's return value is discarded in tail position):
+--   1. ws is followed by a certified T-branch (not a LOADB pair) whose fallthrough arm hits a non-final value
+--      RETURN on W's own line (emits LOAD/MOVE/JUMP, or non-final RETURN via foldJumps — caught by Pass 1);
+--   2. OR ws is followed in straight-line code (no jumps) by an uneliminable W-owned op (a store/table/read/
+--      FORGPREP, a non-FASTCALL CALL whose callee was loaded straight-line from a non-inlinable origin, or a
+--      non-short-circuiting consumer of ws.target on W's own line with validated COND_JUMPS targets), bounded
+--      by a per-wrapper step budget so repeated through-loads stay O(W.sizecode);
+--   3. OR W's precomputed straight-line entry prefix executes an uneliminable side op before ws.pc (O(1)).
+local function bqSiteForcesOwnLine(chunk, W, ws, wTails, prefixPc, fastCalls, budget)
+	if prefixPc ~= nil and prefixPc < ws.pc then
+		return true
+	end
+	local E = ws.endpc
+	local i = W.origCode[E]
+	local F = chunk.protos[ws.callee]
+	if not i then
+		return false
+	end
+	-- Case 1: certified T-branch on ws.target -> non-final value RETURN on W's own line.
+	if wTails[E] == F and wTails[E + i.size] ~= F then
+		local fall, tgt = E + i.size, jumpTarget(i)
+		if tgt and tgt > fall and tgt < W.sizecode and W.origCode[tgt] then
+			local q = fall
+			while q < tgt do
+				local j = W.origCode[q]
+				if not j then
+					break
+				end
+				if j.op == OP.RETURN then
+					local line = W.lines[q]
+					if q < W.sizecode - 1 and j.b >= 2 and line ~= nil and chunk.inlineOwnLine(W, line) then
+						return true
+					end
+					break
+				elseif not BQ_EARLY_RET_LOAD[j.op] or (j.op == OP.LOADB and j.c ~= 0) then
+					break
+				end
+				q += j.size
+			end
+		end
+	end
+	-- Case 2: straight-line post-site consumer of ws.target or uneliminable side op on W's own line.
+	local tracked, nonInline = {}, {}
+	if type(ws.target) == "number" then
+		tracked[ws.target] = true
+	end
+	local q = E
+	while q < W.sizecode do
+		budget[1] -= 1
+		if budget[1] < 0 then
+			return false -- per-wrapper budget exhausted: fail closed conservatively
+		end
+		local j = W.origCode[q]
+		if not j or j.op == OP.RETURN or (q > E and bqJumpsInto(W, q, 0, 0)) then
+			break
+		end
+		local op = j.op
+		local line = W.lines[q]
+		local own = line ~= nil and chunk.inlineOwnLine(W, line)
+		if own and (BQ_FORCED_SIDE_OP[op] or (op == OP.CALL and not fastCalls[q] and nonInline[j.a])) then
+			return true
+		end
+		if own and BQ_FORCED_USE_OP[op] then
+			local valid = true
+			if COND_JUMPS[op] then
+				local jt = jumpTarget(j)
+				valid = jt ~= nil and jt >= 0 and jt < W.sizecode and W.origCode[jt] ~= nil
+			end
+			if valid then
+				local rds = readsWrites(j)
+				for _, r in rds do
+					if tracked[r] then
+						return true
+					end
+				end
+			end
+		end
+		if jumpTarget(j) ~= nil or not BQ_EARLY_RET_LOAD[op] or (op == OP.LOADB and j.c ~= 0) then
+			break
+		end
+		local copied = op == OP.MOVE and tracked[j.b]
+		local nextNonInline = if BQ_NON_INLINE_CALLEE_OP[op] then true
+			elseif op == OP.MOVE then nonInline[j.b]
+			else nil
+		local lo, hi = writeRange(j)
+		if lo then
+			for r = lo, hi do
+				tracked[r] = nil
+				nonInline[r] = nil
+			end
+			if copied then
+				tracked[j.a] = true
+			end
+			if nextNonInline then
+				nonInline[j.a] = true
+			end
+		end
+		q += j.size
+	end
+	return false
+end
+
+-- Returns (paramMaxArgs, calleeTargets):
+--   paramMaxArgs: nil or max argument count of any parameter-driven CALL in W not forced to leave a Pass-1 gap.
+--   calleeTargets: nil or set { [calleeId] = true } of callees whose restored sites in W can hide W's frame.
+local function bqWrapperTargets(chunk, W, wTails)
+	local prefixPc = bqFirstForcedPrefixPc(chunk, W)
+	local fastCalls = bqFastcallCalls(W)
+	local postBudget = { math.max(64, W.sizecode * 2) }
+	local paramMax = bqParamCallMaxArgs(chunk, W, prefixPc, fastCalls, postBudget)
+	local sites = chunk.inlineCallers[W.id]
+	local targets = nil
+	if sites then
+		for _, ws in sites do
+			if not (targets and targets[ws.callee])
+				and not bqSiteForcesOwnLine(chunk, W, ws, wTails, prefixPc, fastCalls, postBudget) then
+				targets = targets or {}
+				targets[ws.callee] = true
+			end
+		end
+	end
+	return paramMax, targets
+end
+
+-- Lazily builds and caches (O(p.sizecode) per proto via chunk.mustLocalCallPcs) the set of non-FASTCALL
+-- OP.CALL pcs in p whose callee register is proven on every path to hold a single immutable non-vararg local
+-- closure (never REF-captured, never mixed with non-closures or distinct closures, and resolving upvalues at
+-- creation time across arbitrary nesting depth without dominance/keepsValueFrom scans).
+-- True iff refusing restored site [site.pc, site.endpc) in p would expose such a call (e.g. `apply(weight, x)`
+-- calling parameter `g` bound to `weight`), where printing `weight(x)` directly lets O2 re-inline `weight` and
+-- strictly lose the real O2 call frame (7 -> 6).
+local function bqSiteCallsLocalClosure(chunk, p, site, mayBeLocal, ancestors)
+	local pcs = chunk.mustLocalCallPcs and chunk.mustLocalCallPcs(p, mayBeLocal) or EMPTY_LIST
+	if pcs == EMPTY_LIST then
+		return false
+	end
+	local pc = site.pc
+	while pc < site.endpc do
+		local targetPid = pcs[pc]
+		if targetPid then
+			local target = chunk.protos[targetPid]
+			if target and not ancestors[target] then
+				return true
+			end
+		end
+		local j = p.origCode[pc]
+		if not j then
+			break
+		end
+		pc += j.size
+	end
+	return false
 end
 
 -- T: the caller's conditional jump at exactly site.endpc keeps the inlined callee's last line (Luau sets no new line
@@ -23349,8 +23962,19 @@ local function bqInlineTail(chunk, p, site, sourceEnd, tails)
 	if not kind or line ~= last or not ret or F.lines[F.sizecode - 1] ~= last then
 		return
 	end
-	local prev = if p.origCode[E - 1] then E - 1 elseif p.origCode[E - 2] and p.origCode[E - 2].size == 2 then E - 2 else nil
+	local prev = nil
+	for back = 1, 4 do
+		local pi = p.origCode[E - back]
+		if pi and pi.pc + pi.size == E then
+			prev = E - back
+			break
+		end
+	end
 	if not prev or prev < site.pc or p.lines[prev] ~= line or bqJumpsInto(p, E, site.pc, E) then
+		return
+	end
+	local tgt = jumpTarget(i)
+	if not tgt or tgt < 0 or tgt >= p.sizecode or not p.origCode[tgt] then
 		return
 	end
 	if (i.op == OP.JUMPIF or i.op == OP.JUMPIFNOT) and i.a == T then -- a leaf copy has no test
@@ -23358,9 +23982,9 @@ local function bqInlineTail(chunk, p, site, sourceEnd, tails)
 	elseif BQ_COMPARE[i.op] and kind == "plain" and table.find((readsWrites(i)), T) then
 		tails[E] = F
 		local l0 = p.origCode[E + i.size]
-		local l1 = l0 and p.origCode[E + i.size + 1]
+		local l1 = l0 and p.origCode[l0.pc + l0.size]
 		if l1 and l0.op == OP.LOADB and l0.b == 0 and l0.c == 1 and l1.op == OP.LOADB and l1.b == 1 and l1.c == 0
-			and l0.a == l1.a and jumpTarget(i) == l1.pc and p.lines[l0.pc] == line and p.lines[l1.pc] == line
+			and l0.a == l1.a and tgt == l1.pc and p.lines[l0.pc] == line and p.lines[l1.pc] == line
 			and not bqJumpsInto(p, l0.pc, E, E) and not bqJumpsInto(p, l1.pc, E, E + 1) then
 			tails[l0.pc], tails[l1.pc] = F, F -- a plain leaf has no LOADB that skips
 		end
@@ -23394,28 +24018,63 @@ local function installInlineCoverage(chunk)
 		return last
 	end
 	for id = 0, #chunk.protos do
-		for _, child in chunk.protos[id].p do
+		local par = chunk.protos[id]
+		for _, child in par.p do
 			parents[child] = parents[child] or {}
-			table.insert(parents[child], chunk.protos[id])
+			table.insert(parents[child], par)
 		end
 	end
 	local function ancestorsOf(p)
 		local ancestors = ancestorCache[p]
 		if not ancestors then
-			local stack = { p }
+			local list = { p }
 			ancestors = { [p] = true }
-			while #stack > 0 do
-				local child = table.remove(stack)
+			local head = 1
+			while head <= #list do
+				local child = list[head]
+				head += 1
 				for _, parent in parents[child.id] or EMPTY_LIST do
 					if not ancestors[parent] then
 						ancestors[parent] = true
-						table.insert(stack, parent)
+						table.insert(list, parent)
 					end
 				end
 			end
+			ancestors._list = list
 			ancestorCache[p] = ancestors
 		end
 		return ancestors
+	end
+	local inlinableAncCache = {}
+	-- Strict enclosing protos into which F could be inlined (stops ascending past vararg intermediates,
+	-- which Luau can never inline into their own parents).
+	local function inlinableAncestorsOf(F)
+		local set = inlinableAncCache[F]
+		if not set then
+			set = {}
+			local stack = {}
+			for _, par in parents[F.id] or EMPTY_LIST do
+				if not set[par] then
+					set[par] = true
+					if not par.isvararg then
+						table.insert(stack, par)
+					end
+				end
+			end
+			while #stack > 0 do
+				local cur = table.remove(stack)
+				for _, par in parents[cur.id] or EMPTY_LIST do
+					if not set[par] then
+						set[par] = true
+						if not par.isvararg then
+							table.insert(stack, par)
+						end
+					end
+				end
+			end
+			inlinableAncCache[F] = set
+		end
+		return set
 	end
 	local ownerIndex = nil
 	local function ownersOf(line)
@@ -23448,14 +24107,28 @@ local function installInlineCoverage(chunk)
 				return false
 			end
 		end
+		local localCache = {}
+		local function mayBeLocal(F)
+			local v = localCache[F]
+			if v == nil then
+				v = bqMayBeLocalClosure(F, parents)
+				localCache[F] = v
+			end
+			return v
+		end
+		local tailsByProto = {}
 		for id = 0, #chunk.protos do
 			local p = chunk.protos[id]
 			local ancestors, covered, tails = ancestorsOf(p), {}, {}
 			for _, site in chunk.inlineCallers[id] or EMPTY_LIST do
+				local callee = chunk.protos[site.callee]
 				for pc = site.pc, site.endpc - 1 do
-					covered[pc] = true
+					covered[pc] = callee
 				end
 				bqInlineTail(chunk, p, site, sourceEnd, tails) -- #192 T: the consumer after an inline body
+			end
+			if chunk.inlineCallers[id] then
+				tailsByProto[id] = tails
 			end
 			local created, createdReg = nil, nil
 			for pc = 0, p.sizecode - 1 do
@@ -23472,8 +24145,11 @@ local function installInlineCoverage(chunk)
 				elseif i.op ~= OP.CAPTURE then
 					created, createdReg = nil, nil
 				end
-				-- An inline return never emits RETURN, and vararg functions cannot be inlined.
-				if covered[pc] or i.op == OP.RETURN or i.op == OP.PREPVARARGS then
+				-- An inline return emits no value RETURN except when foldJumps rewrites a discarded early return's
+				-- JUMP into a copy of the caller's RETURN (void or value) keeping the inlined wrapper's line.
+				-- Check non-final RETURN against local-closure owners that actually have an early exit on that line.
+				local isNonFinalRet = i.op == OP.RETURN and pc < p.sizecode - 1
+				if (i.op == OP.RETURN and not isNonFinalRet) or i.op == OP.PREPVARARGS then
 					continue
 				end
 				local line = p.lines[pc]
@@ -23482,10 +24158,165 @@ local function installInlineCoverage(chunk)
 				end
 				for _, owner in ownersOf(line) do
 					-- Creating a closure is not executing its body. Ancestors are not available for inlining.
-					if not owner.isvararg and not ancestors[owner] and owner ~= created and tails[pc] ~= owner
+					-- Non-local closures (table-field / global definitions) can never be inlined by Luau, so caller
+					-- instructions sharing their line (e.g. `function M.f(...) ... end return 1`) cannot be inlined
+					-- body code of `owner`.
+					if not owner.isvararg and not ancestors[owner] and owner ~= created
+						and covered[pc] ~= owner and tails[pc] ~= owner
+						and mayBeLocal(owner)
+						and (not isNonFinalRet or bqHasEarlyExitAtLine(owner, line))
 						and not bqBoundaryExempt(p, pc, owner) then
-						chunk.inlineGap = { caller = id, pc = pc, line = line, owner = owner.id }
+						chunk.inlineGap = { caller = id, pc = pc, line = line, owner = owner.id, pass = 1 }
 						return false
+					end
+				end
+			end
+		end
+		-- Pass 2: refuse when a lexically visible local wrapper W (W ~= p, W ~= site.callee) could have been inlined
+		-- around a restored site without leaving W-owned lines. Indexed by parent proto and ancestor presence
+		-- so disjoint scopes never pay O(callers * wrappers).
+		local paramWrappers = nil
+		local calDesc, calSibs = nil, nil
+		-- Keep up to 3 earliest wrappers per parent (handles both anc and callee sharing the earliest linedefined).
+		local function addSib(sibs, par, W)
+			local arr = sibs[par]
+			if not arr then
+				sibs[par] = { W }
+				return
+			end
+			for k = 1, #arr do
+				local cur = arr[k]
+				if W.linedefined < cur.linedefined or (W.linedefined == cur.linedefined and W.id < cur.id) then
+					table.insert(arr, k, W)
+					if #arr > 3 then
+						arr[4] = nil
+					end
+					return
+				end
+			end
+			if #arr < 3 then
+				table.insert(arr, W)
+			end
+		end
+		local function recordWrapper(descMap, sibs, W)
+			for anc in inlinableAncestorsOf(W) do
+				local cur = descMap[anc]
+				if not cur then
+					descMap[anc] = W
+				elseif type(cur) == "table" and cur.id ~= nil then
+					if cur ~= W then
+						descMap[anc] = { cur, W } -- retain two actual descendant wrapper protos
+					end
+				end
+			end
+			for _, par in parents[W.id] or EMPTY_LIST do
+				addSib(sibs, par, W)
+			end
+		end
+		for id = 0, #chunk.protos do
+			local W = chunk.protos[id]
+			if W ~= chunk.main and not W.isvararg and mayBeLocal(W) then
+				local paramMax, targets = bqWrapperTargets(chunk, W, tailsByProto[id] or EMPTY_LIST)
+				if paramMax ~= nil then
+					paramWrappers = paramWrappers or { desc = {}, sibs = {} }
+					local bucket = if paramMax >= 4 then 4 else paramMax
+					for b = 0, bucket do
+						local dm = paramWrappers.desc[b]
+						if not dm then
+							dm = {}
+							paramWrappers.desc[b] = dm
+							paramWrappers.sibs[b] = {}
+						end
+						recordWrapper(dm, paramWrappers.sibs[b], W)
+					end
+				end
+				if targets then
+					calDesc, calSibs = calDesc or {}, calSibs or {}
+					for cid in targets do
+						local dm = calDesc[cid]
+						if not dm then
+							dm = {}
+							calDesc[cid] = dm
+							calSibs[cid] = {}
+						end
+						recordWrapper(dm, calSibs[cid], W)
+					end
+				end
+			end
+		end
+		if paramWrappers or calDesc then
+			local function visibleWrapper(p, ancestors, callee, descMap, sibs)
+				local d = descMap[p]
+				if d then
+					if d.id ~= nil then
+						if d ~= callee then
+							return d.id
+						end
+					else
+						return if d[1] ~= callee then d[1].id else d[2].id
+					end
+				end
+				for _, anc in ancestors._list do
+					for _, par in parents[anc.id] or EMPTY_LIST do
+						local arr = sibs[par]
+						if arr then
+							for k = 1, #arr do
+								local w = arr[k]
+								if w.linedefined > anc.linedefined then
+									break
+								end
+								if w ~= anc and w ~= callee and not ancestors[w] then
+									return w.id
+								end
+							end
+						end
+					end
+				end
+				return nil
+			end
+			for id = 0, #chunk.protos do
+				local sites = chunk.inlineCallers[id]
+				if not sites then
+					continue
+				end
+				local p = chunk.protos[id]
+				local ancestors = ancestorsOf(p)
+				local siteLive = nil
+				local seenDirect = nil
+				for _, site in sites do
+					local cid = site.callee
+					local callee = chunk.protos[cid]
+					if paramWrappers then
+						local insn = p.code[site.pc]
+						local nargs = if insn and insn.tree and insn.tree.args then #insn.tree.args else 0
+						local b = if nargs >= 4 then 4 else nargs
+						local dm = paramWrappers.desc[b]
+						if dm then
+							local wid = visibleWrapper(p, ancestors, callee, dm, paramWrappers.sibs[b])
+							if wid then
+								if siteLive == nil then
+									siteLive = if chunk.siteLiveProtos then chunk.siteLiveProtos(p, sites) else true
+								end
+								local lv = if siteLive == true then true else siteLive[site.pc]
+								if lv == true or lv == cid or (type(lv) == "table" and lv[cid]) then
+									if not bqSiteCallsLocalClosure(chunk, p, site, mayBeLocal, ancestors) then
+										chunk.inlineGap = { caller = id, pc = site.pc, line = p.lines[site.pc] or 0, owner = wid, pass = 2 }
+										return false
+									end
+								end
+							end
+						end
+					end
+					if calDesc and calDesc[cid] and not (seenDirect and seenDirect[cid]) then
+						local wid = visibleWrapper(p, ancestors, callee, calDesc[cid], calSibs[cid])
+						if wid and not bqSiteCallsLocalClosure(chunk, p, site, mayBeLocal, ancestors) then
+							chunk.inlineGap = { caller = id, pc = site.pc, line = p.lines[site.pc] or 0, owner = wid, pass = 2 }
+							return false
+						end
+						if not wid then
+							seenDirect = seenDirect or {}
+							seenDirect[cid] = true
+						end
 					end
 				end
 			end
@@ -23579,6 +24410,1795 @@ local function installUpFunc(chunk, creators, wcount, closuresOf, idOf)
 	end
 	chunk.upFunc = function(Q, u)
 		return upFunc(Q, u, 0)
+	end
+	-- Linear, SCC-scheduled must-hold-local-closure forward analysis for Pass 2 `bqSiteCallsLocalClosure`
+	-- (dual of `protoFlowOf`'s may-hold analysis): computes, per proto X (once, O(X.sizecode)), both
+	--   - `caps[cpc][u+1]` = exact proto ID proven on EVERY path reaching creation site `cpc` for `CAPTURE VAL`/
+	--     `CAPTURE UPVAL` (never `CAPTURE REF`, never mixed with non-closures or another closure), or `false`;
+	--   - `calls[pc]` = true for every non-FASTCALL OP.CALL whose callee register is proven on every path to hold
+	--     a single immutable non-vararg local closure (matching `mayBeLocal`).
+	-- Lattice per register: nil = unvisited/TOP; number = definite single non-vararg local proto ID; false = TOP
+	-- (params, non-closure writes, CALL clobbers, mixed joins, or any register ever REF-captured in X).
+	-- Memoized per proto (no 8-hop depth cap; uses an active-set cycle guard only) and uses zero dominance scans.
+	local mustFlowCache, mustUpCache, mustInProgress = {}, {}, {}
+	local mustFlowOf, upMustLocal
+	local function mustJoin(dstVal, srcVal)
+		if dstVal == nil then
+			return srcVal
+		elseif dstVal == srcVal then
+			return dstVal
+		end
+		return false
+	end
+	upMustLocal = function(Q, u, mayBeLocal)
+		local row = mustUpCache[Q]
+		if row then
+			local cached = row[u]
+			if cached ~= nil then
+				return cached
+			end
+		end
+		local cr = creators[idOf[Q]]
+		if not cr or #cr == 0 then
+			return false
+		end
+		local acc, hitCycle = nil, false
+		for _, site in cr do
+			local cap = site.caps[u + 1]
+			if not cap or cap.a == 1 then
+				acc = false
+				break
+			end
+			if mustInProgress[site.X] then
+				acc, hitCycle = false, true
+				break
+			end
+			local flow = mustFlowOf(site.X, mayBeLocal)
+			if not flow then
+				acc = false
+				break
+			end
+			local cRow = flow.caps[site.pc]
+			local v = if cRow then cRow[u + 1] else false
+			if not v then
+				acc = false
+				break
+			end
+			acc = mustJoin(acc, v)
+			if acc == false then
+				break
+			end
+		end
+		local res = if acc then acc else false
+		if not hitCycle then
+			if not row then
+				row = {}
+				mustUpCache[Q] = row
+			end
+			row[u] = res
+		end
+		return res
+	end
+	mustFlowOf = function(X, mayBeLocal)
+		local cached = mustFlowCache[X]
+		if cached ~= nil then
+			return cached or nil
+		end
+		if mustInProgress[X] then
+			return nil
+		end
+		mustInProgress[X] = true
+		local function fail()
+			mustInProgress[X] = nil
+			mustFlowCache[X] = false
+			return nil
+		end
+		if X.sizecode == 0 then
+			mustInProgress[X] = nil
+			local res = { caps = EMPTY_LIST, calls = EMPTY_LIST }
+			mustFlowCache[X] = res
+			return res
+		end
+		local maxStack, xNups = X.maxstack, X.nups
+		local instPcs, nInst = {}, 0
+		local insStart, closureNext, closureNups, closurePid = {}, {}, {}, {}
+		local fastCalls = bqFastcallCalls(X)
+		local pc = 0
+		while pc < X.sizecode do
+			local j = X.origCode[pc]
+			if not j or j.op == OP.CAPTURE then
+				return fail()
+			end
+			insStart[pc] = true
+			nInst += 1
+			instPcs[nInst] = pc
+			local op = j.op
+			if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+				local pid = if op == OP.NEWCLOSURE then X.p[j.d] else (X.k[j.d] and X.k[j.d].proto)
+				local child = pid and chunk.protos[pid]
+				if not child then
+					return fail()
+				end
+				local nups = child.nups
+				local base = pc + j.size
+				for k = 0, nups - 1 do
+					local cap = X.origCode[base + k]
+					if not cap or cap.op ~= OP.CAPTURE then
+						return fail()
+					end
+					if cap.a == 0 or cap.a == 1 then
+						if cap.b < 0 or cap.b >= maxStack then
+							return fail()
+						end
+					elseif cap.a == 2 then
+						if cap.b < 0 or cap.b >= xNups then
+							return fail()
+						end
+					else
+						return fail()
+					end
+				end
+				local nx = base + nups
+				closureNext[pc], closureNups[pc], closurePid[pc] = nx, nups, pid
+				pc = nx
+			else
+				if op == OP.GETUPVAL and (j.b < 0 or j.b >= xNups) then
+					return fail()
+				end
+				pc += j.size
+			end
+		end
+		if pc ~= X.sizecode or not insStart[0] then
+			return fail()
+		end
+		-- Pass 2: validate jumps/fallthroughs and build basic blocks.
+		local leaders = { [0] = true }
+		for idx = 1, nInst do
+			local ipc = instPcs[idx]
+			local j = X.origCode[ipc]
+			local op = j.op
+			local nx = closureNext[ipc] or (ipc + j.size)
+			local t = jumpTarget(j)
+			if t ~= nil then
+				if not insStart[t] then
+					return fail()
+				end
+				leaders[t] = true
+				if nx < X.sizecode then
+					leaders[nx] = true
+				end
+			elseif op == OP.RETURN and nx < X.sizecode then
+				leaders[nx] = true
+			end
+			local noFall = op == OP.JUMP or op == OP.JUMPX or op == OP.JUMPBACK or op == OP.RETURN
+				or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT
+				or (op == OP.LOADB and j.c ~= 0)
+			if not noFall and (nx >= X.sizecode or not insStart[nx]) then
+				return fail()
+			end
+		end
+		local bFirst, bLast, bSucc1, bSucc2, blockOf = {}, {}, {}, {}, {}
+		local nBlocks = 0
+		for idx = 1, nInst do
+			local ipc = instPcs[idx]
+			if leaders[ipc] then
+				nBlocks += 1
+				bFirst[nBlocks] = idx
+				blockOf[ipc] = nBlocks
+			end
+			bLast[nBlocks] = idx
+		end
+		for bi = 1, nBlocks do
+			local lpc = instPcs[bLast[bi]]
+			local j = X.origCode[lpc]
+			local op = j.op
+			local nx = closureNext[lpc] or (lpc + j.size)
+			local t = jumpTarget(j)
+			local noFall = op == OP.JUMP or op == OP.JUMPX or op == OP.JUMPBACK or op == OP.RETURN
+				or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT
+				or (op == OP.LOADB and j.c ~= 0)
+			local s1, s2 = nil, nil
+			if t ~= nil then
+				s1 = blockOf[t]
+			end
+			if not noFall then
+				local sf = blockOf[nx]
+				if not s1 then
+					s1 = sf
+				elseif sf ~= s1 then
+					s2 = sf
+				end
+			end
+			bSucc1[bi], bSucc2[bi] = s1, s2
+		end
+		-- Iterative Tarjan SCC decomposition from entry block 1 (emits reverse topological order).
+		local disc, low, onStack, tStack, tsn = {}, {}, {}, {}, 0
+		local sccs, nScc, sccOf, timer = {}, 0, {}, 0
+		local dfsNode, dfsStep, dn = { 1 }, { 0 }, 1
+		while dn > 0 do
+			local u, step = dfsNode[dn], dfsStep[dn]
+			if step == 0 then
+				timer += 1
+				disc[u], low[u] = timer, timer
+				tsn += 1
+				tStack[tsn] = u
+				onStack[u] = true
+				dfsStep[dn] = 1
+			elseif step == 1 then
+				local s1 = bSucc1[u]
+				if s1 then
+					if not disc[s1] then
+						dfsStep[dn] = 2
+						dn += 1
+						dfsNode[dn], dfsStep[dn] = s1, 0
+					else
+						if onStack[s1] and disc[s1] < low[u] then
+							low[u] = disc[s1]
+						end
+						dfsStep[dn] = 3
+					end
+				else
+					dfsStep[dn] = 3
+				end
+			elseif step == 2 then
+				local s1 = bSucc1[u]
+				if low[s1] < low[u] then
+					low[u] = low[s1]
+				end
+				dfsStep[dn] = 3
+			elseif step == 3 then
+				local s2 = bSucc2[u]
+				if s2 then
+					if not disc[s2] then
+						dfsStep[dn] = 4
+						dn += 1
+						dfsNode[dn], dfsStep[dn] = s2, 0
+					else
+						if onStack[s2] and disc[s2] < low[u] then
+							low[u] = disc[s2]
+						end
+						dfsStep[dn] = 5
+					end
+				else
+					dfsStep[dn] = 5
+				end
+			elseif step == 4 then
+				local s2 = bSucc2[u]
+				if low[s2] < low[u] then
+					low[u] = low[s2]
+				end
+				dfsStep[dn] = 5
+			else
+				if low[u] == disc[u] then
+					nScc += 1
+					local comp = {}
+					while true do
+						local w = tStack[tsn]
+						tsn -= 1
+						onStack[w] = nil
+						sccOf[w] = nScc
+						table.insert(comp, w)
+						if w == u then
+							break
+						end
+					end
+					sccs[nScc] = comp
+				end
+				dn -= 1
+			end
+		end
+		-- Track only registers that can receive or read a closure value.
+		-- Each syntactic definition site (NEWCLOSURE / DUPCLOSURE / GETUPVAL at `cur`) gets its own `defPc` token
+		-- (with `pidOfDef[cur] = pid`), so equal-proto joins of TWO distinct assignments (`if x then g = weight else
+		-- g = weight end`, `for ... do g = weight end`) disagree on `defPc` and degrade to TOP (`false`), whereas
+		-- joins that preserve a single immutable binding keep the same `defPc`.
+		-- Open REF-captured cells (`CAPTURE REF r`) are tracked flow-sensitively in `inRef` (may-be-open-REF, OR-joined
+		-- across predecessors and cleared by `CLOSEUPVALS A` for `r >= A`), so an unrelated earlier/later REF-captured
+		-- lifetime on the same physical register never conflates with an uncaptured closure binding.
+		local tracked, nTracked, hasSeed = {}, 0, false
+		local function markTracked(r)
+			if not tracked[r] then
+				tracked[r] = true
+				nTracked += 1
+			end
+		end
+		local function inlinablePid(pid)
+			if not pid then
+				return false
+			end
+			local target = chunk.protos[pid]
+			if target and target ~= chunk.main and not target.isvararg and mayBeLocal(target) then
+				return pid
+			end
+			return false
+		end
+		local upCacheLocal = {}
+		local function upOfX(u)
+			local v = upCacheLocal[u]
+			if v == nil then
+				v = upMustLocal(X, u, mayBeLocal)
+				upCacheLocal[u] = v
+			end
+			return v
+		end
+		for ci = nScc, 1, -1 do
+			for _, bi in sccs[ci] do
+				for idx = bFirst[bi], bLast[bi] do
+					local ipc = instPcs[idx]
+					local j = X.origCode[ipc]
+					local op = j.op
+					if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+						if inlinablePid(closurePid[ipc]) then
+							markTracked(j.a)
+							hasSeed = true
+						end
+					elseif op == OP.GETUPVAL then
+						if upOfX(j.b) then
+							markTracked(j.a)
+							hasSeed = true
+						end
+					elseif op == OP.MOVE then
+						markTracked(j.a)
+						markTracked(j.b)
+					end
+				end
+			end
+		end
+		-- Even if no register seed exists in X, X may still forward an UPVAL capture directly (`cap.a == 2`).
+		local caps, calls = {}, {}
+		if not hasSeed then
+			for ci = nScc, 1, -1 do
+				for _, bi in sccs[ci] do
+					for idx = bFirst[bi], bLast[bi] do
+						local ipc = instPcs[idx]
+						local nups = closureNups[ipc]
+						if nups and nups > 0 then
+							local j = X.origCode[ipc]
+							local base = ipc + j.size
+							local row = nil
+							for k = 1, nups do
+								local cap = X.origCode[base + k - 1]
+								if cap.a == 2 then
+									local uv = upOfX(cap.b)
+									if uv then
+										row = row or {}
+										row[k] = uv
+									end
+								end
+							end
+							if row then
+								caps[ipc] = row
+							end
+						end
+					end
+				end
+			end
+			mustInProgress[X] = nil
+			local res = {
+				caps = if next(caps) ~= nil then caps else EMPTY_LIST,
+				calls = EMPTY_LIST,
+			}
+			mustFlowCache[X] = res
+			return res
+		end
+		-- Precompute mutable-local closure definitions (`mutDefPc[cur] = true`) in O(sizecode + #locvars log #locvars):
+		-- A closure definition at `cur` writing register `r` cannot produce a re-inlinable immutable local on
+		-- no-inline retry when the printer emits it as an assignment to a mutable local (`local g; ... g = weight`
+		-- or `local g = weight; ... g = nil`):
+		--   - With debug locals (`X.locvars` non-empty, g2): `cur` writes inside an already-open local's live range
+		--     (`lv.startpc < cur and cur < lv.endpc`) OR another write to `r` occurs later inside the live range
+		--     `[lv.startpc, lv.endpc)` of the local declared right after `cur` (`lv.startpc == nx`).
+		--   - Without debug locals (g1): `r` was previously initialized by `LOADNIL` (at a pc < cur) AND `cur`'s
+		--     value in `r` has >= 2 distinct reading instructions in `X.origCode` (so the printer materializes the
+		--     shared `v = weight` assignment instead of folding `weight` inline into a single call site).
+		local mutDefPc = {}
+		local hasLocvars = X.locvars ~= nil and #X.locvars > 0
+		if hasLocvars then
+			local writesByReg, defsByReg = {}, {}
+			local function addWrite(r, wpc)
+				local arr = writesByReg[r]
+				if not arr then
+					arr = {}
+					writesByReg[r] = arr
+				end
+				arr[#arr + 1] = wpc
+			end
+			for idx = 1, nInst do
+				local ipc = instPcs[idx]
+				local j = X.origCode[ipc]
+				local op = j.op
+				if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE or op == OP.GETUPVAL then
+					local dArr = defsByReg[j.a]
+					if not dArr then
+						dArr = {}
+						defsByReg[j.a] = dArr
+					end
+					dArr[#dArr + 1] = ipc
+				end
+				if op == OP.FORNPREP or op == OP.FORNLOOP
+					or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT then
+					addWrite(j.a, ipc)
+					addWrite(j.a + 1, ipc)
+					addWrite(j.a + 2, ipc)
+				elseif op == OP.FORGLOOP then
+					local nvars = bit32.band(j.aux or 0, 0xff)
+					addWrite(j.a + 2, ipc)
+					for r = j.a + 3, j.a + 2 + nvars do
+						addWrite(r, ipc)
+					end
+				elseif op == OP.CALL or (op == OP.GETVARARGS and j.b == 0) then
+					addWrite(j.a, ipc)
+				else
+					local lo, hi = writeRange(j)
+					if lo and hi >= lo then
+						for r = lo, hi do
+							addWrite(r, ipc)
+						end
+					end
+				end
+			end
+			local function hasWriteIn(arr, loPc, hiPc)
+				if not arr or loPc >= hiPc then
+					return false
+				end
+				local lo, hi, first = 1, #arr, #arr + 1
+				while lo <= hi do
+					local mid = (lo + hi) // 2
+					if arr[mid] >= loPc then
+						first, hi = mid, mid - 1
+					else
+						lo = mid + 1
+					end
+				end
+				return first <= #arr and arr[first] < hiPc
+			end
+			local locsByReg = {}
+			for _, lv in X.locvars do
+				if defsByReg[lv.reg] then
+					local arr = locsByReg[lv.reg]
+					if not arr then
+						arr = {}
+						locsByReg[lv.reg] = arr
+					end
+					arr[#arr + 1] = lv
+				end
+			end
+			for r, lvs in locsByReg do
+				table.sort(lvs, function(a, b)
+					if a.startpc ~= b.startpc then
+						return a.startpc < b.startpc
+					end
+					return a.endpc < b.endpc
+				end)
+				local dArr, wArr = defsByReg[r], writesByReg[r]
+				local k1, maxEnd, k2, nLvs = 1, -1, 1, #lvs
+				for _, ipc in dArr do
+					while k1 <= nLvs and lvs[k1].startpc <= ipc do
+						if lvs[k1].endpc > maxEnd then
+							maxEnd = lvs[k1].endpc
+						end
+						k1 += 1
+					end
+					if ipc < maxEnd then
+						mutDefPc[ipc] = true
+					else
+						local j = X.origCode[ipc]
+						local nx = closureNext[ipc] or (ipc + j.size)
+						while k2 <= nLvs and lvs[k2].startpc < nx do
+							k2 += 1
+						end
+						local hiEnd = -1
+						local k3 = k2
+						while k3 <= nLvs and lvs[k3].startpc == nx do
+							if lvs[k3].endpc > hiEnd then
+								hiEnd = lvs[k3].endpc
+							end
+							k3 += 1
+						end
+						if hiEnd > nx and hasWriteIn(wArr, nx, hiEnd) then
+							mutDefPc[ipc] = true
+						end
+					end
+				end
+			end
+		else
+			local lastWriteIsNil, prevNilAt = {}, {}
+			for idx = 1, nInst do
+				local ipc = instPcs[idx]
+				local j = X.origCode[ipc]
+				local op = j.op
+				if (op == OP.NEWCLOSURE or op == OP.DUPCLOSURE or op == OP.GETUPVAL) and lastWriteIsNil[j.a] then
+					prevNilAt[ipc] = true
+				end
+				if op == OP.LOADNIL then
+					lastWriteIsNil[j.a] = true
+				elseif op == OP.CALL or (op == OP.GETVARARGS and j.b == 0) then
+					for r in lastWriteIsNil do
+						if r >= j.a then
+							lastWriteIsNil[r] = nil
+						end
+					end
+				elseif op == OP.FORNPREP or op == OP.FORNLOOP
+					or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT then
+					lastWriteIsNil[j.a], lastWriteIsNil[j.a + 1], lastWriteIsNil[j.a + 2] = nil, nil, nil
+				elseif op == OP.FORGLOOP then
+					local nvars = bit32.band(j.aux or 0, 0xff)
+					lastWriteIsNil[j.a + 2] = nil
+					for r = j.a + 3, j.a + 2 + nvars do
+						lastWriteIsNil[r] = nil
+					end
+				else
+					local lo, hi = writeRange(j)
+					if lo and hi >= lo then
+						for r = lo, hi do
+							lastWriteIsNil[r] = nil
+						end
+					end
+				end
+			end
+			if next(prevNilAt) ~= nil then
+				-- Count reads of r occurring strictly after `cur` before r is overwritten (when `prevNilAt[cur]`).
+				local nilRegs = {}
+				for ipc in prevNilAt do
+					nilRegs[X.origCode[ipc].a] = true
+				end
+				local readsAfter = {}
+				for idx = nInst, 1, -1 do
+					local ipc = instPcs[idx]
+					local j = X.origCode[ipc]
+					local op = j.op
+					if prevNilAt[ipc] and (readsAfter[j.a] or 0) >= 2 then
+						mutDefPc[ipc] = true
+					end
+					if op == OP.CALL or (op == OP.GETVARARGS and j.b == 0) then
+						for r in readsAfter do
+							if r >= j.a then
+								readsAfter[r] = nil
+							end
+						end
+					else
+						local lo, hi = writeRange(j)
+						if lo and hi >= lo then
+							for r = lo, hi do
+								readsAfter[r] = nil
+							end
+						end
+					end
+					local rds = readsWrites(j)
+					for _, r in rds do
+						if nilRegs[r] then
+							readsAfter[r] = (readsAfter[r] or 0) + 1
+						end
+					end
+				end
+			end
+		end
+		-- Forward must-hold propagation over SCCs in topological order (height <= 2 per register:
+		-- unvisited -> defPc -> false, and openRef: nil -> true).
+		local inState, inRef, pidOfDef = { [1] = {} }, { [1] = {} }, {}
+		local curCi, curQ, curQTail, curInQ, curBudget
+		local function feedSucc(target, st, rf, intraOnly)
+			if not target or (intraOnly and sccOf[target] ~= curCi) then
+				return true
+			end
+			local dst = inState[target]
+			local dstRef = inRef[target]
+			if not dst then
+				dst, dstRef = {}, {}
+				for r, v in st do
+					if curBudget then
+						curBudget -= 1
+						if curBudget < 0 then
+							return false
+						end
+					end
+					dst[r] = v
+				end
+				for r in rf do
+					if curBudget then
+						curBudget -= 1
+						if curBudget < 0 then
+							return false
+						end
+					end
+					dstRef[r] = true
+				end
+				inState[target], inRef[target] = dst, dstRef
+				if curQ and sccOf[target] == curCi and not curInQ[target] then
+					curQTail += 1
+					curQ[curQTail] = target
+					curInQ[target] = true
+				end
+				return true
+			end
+			local changed = false
+			-- Any tracked register absent from st (i.e. TOP on this incoming edge) or carrying a different defPc
+			-- degrades dst[r] to false (TOP).
+			for r, dv in dst do
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+				if dv ~= false then
+					local sv = st[r]
+					if sv ~= dv then
+						dst[r] = false
+						changed = true
+					end
+				end
+			end
+			-- May-be-open-REF joins by OR; any newly open REF cell also invalidates dst[r].
+			for r in rf do
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+				if not dstRef[r] then
+					dstRef[r] = true
+					if dst[r] and dst[r] ~= false then
+						dst[r] = false
+					end
+					changed = true
+				end
+			end
+			if changed and curQ and sccOf[target] == curCi and not curInQ[target] then
+				curQTail += 1
+				curQ[curQTail] = target
+				curInQ[target] = true
+			end
+			return true
+		end
+		local function stepBlock(bi, record, killCyclic)
+			local st, rf = {}, {}
+			local srcRef = inRef[bi]
+			if srcRef then
+				for r in srcRef do
+					if curBudget then
+						curBudget -= 1
+						if curBudget < 0 then
+							return false
+						end
+					end
+					rf[r] = true
+				end
+			end
+			for r, v in inState[bi] do
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+				if v and not rf[r] then
+					st[r] = v
+				end
+			end
+			for idx = bFirst[bi], bLast[bi] do
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+				local cur = instPcs[idx]
+				local j = X.origCode[cur]
+				local op = j.op
+				if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+					-- Update destination register BEFORE recording captures so recursive self-captures
+					-- (`cap.b == j.a`) observe the newly created closure, never a stale prior register occupant.
+					-- Do NOT suppress `st[j.a]` on `mutDefPc[cur]`: a CAPTURE VAL copies the closure value into
+					-- an immutable upvalue slot in the child; `mutDefPc` applies only at OP.CALL in X itself.
+					if tracked[j.a] then
+						if not rf[j.a] then
+							local pid = inlinablePid(closurePid[cur])
+							if pid then
+								pidOfDef[cur] = pid
+								st[j.a] = cur
+							else
+								st[j.a] = nil
+							end
+						else
+							st[j.a] = nil
+						end
+					end
+					local nups = closureNups[cur]
+					if nups > 0 then
+						local row = nil
+						local base = cur + j.size
+						for k = 1, nups do
+							local cap = X.origCode[base + k - 1]
+							if cap.a == 1 then
+								rf[cap.b] = true
+								st[cap.b] = nil
+							elseif record then
+								local cv = if cap.a == 2 then upOfX(cap.b)
+									elseif cap.a == 0 and not rf[cap.b] then (st[cap.b] and pidOfDef[st[cap.b]] or false)
+									else false
+								if cv then
+									row = row or {}
+									row[k] = cv
+								end
+							end
+						end
+						if record and row then
+							caps[cur] = row
+						end
+					end
+				elseif op == OP.CLOSEUPVALS then
+					for r in rf do
+						if r >= j.a then
+							rf[r] = nil
+						end
+					end
+				elseif op == OP.CALL then
+					if record and not fastCalls[cur] and st[j.a] and not rf[j.a] and not mutDefPc[st[j.a]] then
+						calls[cur] = pidOfDef[st[j.a]]
+					end
+					for r in st do
+						if r >= j.a then
+							st[r] = nil
+						end
+					end
+				elseif op == OP.MOVE then
+					if tracked[j.a] then
+						st[j.a] = if not rf[j.a] and not rf[j.b] then st[j.b] else nil
+					end
+				elseif op == OP.GETUPVAL then
+					if tracked[j.a] then
+						if not rf[j.a] then
+							local uv = upOfX(j.b)
+							if uv then
+								pidOfDef[cur] = uv
+								st[j.a] = cur
+							else
+								st[j.a] = nil
+							end
+						else
+							st[j.a] = nil
+						end
+					end
+				elseif op == OP.GETVARARGS and j.b == 0 then
+					for r in st do
+						if r >= j.a then
+							st[r] = nil
+						end
+					end
+				elseif op == OP.FORNPREP or op == OP.FORNLOOP then
+					st[j.a], st[j.a + 1], st[j.a + 2] = nil, nil, nil
+				elseif op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT then
+					st[j.a], st[j.a + 1], st[j.a + 2] = nil, nil, nil
+				elseif op == OP.FORGLOOP then
+					local nvars = bit32.band(j.aux or 0, 0xff)
+					st[j.a + 2] = nil
+					for r = j.a + 3, j.a + 2 + nvars do
+						st[r] = nil
+					end
+				else
+					local lo, hi = writeRange(j)
+					if lo and hi >= lo then
+						for r = lo, hi do
+							st[r] = nil
+						end
+					end
+				end
+			end
+			local intraOnly = not record
+			local s1, s2 = bSucc1[bi], bSucc2[bi]
+			if killCyclic then
+				-- Inside a cyclic SCC, a register assigned inside the loop body (e.g. `repeat g = weight until x`)
+				-- is printed as a mutable loop-assigned local (`v3 = weight`), so Luau O2 will not re-inline `v3(...)`
+				-- after loop exit. Kill any defPc originating inside `killCyclic` before leaving the SCC.
+				local outSt = nil
+				for _, succ in { s1, s2 } do
+					if succ and sccOf[succ] ~= curCi then
+						if not outSt then
+							outSt = {}
+							for r, defPc in st do
+								if not killCyclic[defPc] then
+									outSt[r] = defPc
+								end
+							end
+						end
+						if not feedSucc(succ, outSt, rf, false) then
+							return false
+						end
+					elseif succ then
+						if not feedSucc(succ, st, rf, intraOnly) then
+							return false
+						end
+					end
+				end
+				return true
+			end
+			if not feedSucc(s1, st, rf, intraOnly) then
+				return false
+			end
+			return feedSucc(s2, st, rf, intraOnly)
+		end
+		local budgetScale = math.max(32, nTracked * 4)
+		for ci = nScc, 1, -1 do
+			local comp = sccs[ci]
+			local isCyclic = #comp > 1 or bSucc1[comp[1]] == comp[1] or bSucc2[comp[1]] == comp[1]
+			if not isCyclic then
+				local bi = comp[1]
+				if inState[bi] then
+					curBudget, curCi, curQ, curQTail, curInQ = nil, ci, nil, 0, nil
+					stepBlock(bi, true, nil)
+				end
+			else
+				local sccInsts, sccDefs = 0, {}
+				for _, bi in comp do
+					sccInsts += bLast[bi] - bFirst[bi] + 1
+					for idx = bFirst[bi], bLast[bi] do
+						sccDefs[instPcs[idx]] = true
+					end
+				end
+				-- Snapshot entry states before running the cyclic SCC so budget exhaustion can preserve
+				-- provably loop-invariant registers (unwritten and un-REF-captured anywhere in `comp`).
+				local entrySt, entryRef, anyEntry = nil, {}, false
+				for _, bi in comp do
+					local st0 = inState[bi]
+					if st0 then
+						if not anyEntry then
+							anyEntry = true
+							entrySt = {}
+							for r, v in st0 do
+								entrySt[r] = v
+							end
+						else
+							for r, dv in entrySt do
+								if dv ~= false and st0[r] ~= dv then
+									entrySt[r] = false
+								end
+							end
+						end
+						local rf0 = inRef[bi]
+						if rf0 then
+							for r in rf0 do
+								entryRef[r] = true
+							end
+						end
+					end
+				end
+				local q, qHead, inQueue = {}, 1, {}
+				curBudget, curCi, curQ, curQTail, curInQ = math.max(256, sccInsts * budgetScale), ci, q, 0, inQueue
+				for k = #comp, 1, -1 do
+					local bi = comp[k]
+					if inState[bi] then
+						curQTail += 1
+						q[curQTail] = bi
+						inQueue[bi] = true
+					end
+				end
+				local exhausted = false
+				while qHead <= curQTail do
+					local bi = q[qHead]
+					q[qHead] = nil
+					qHead += 1
+					inQueue[bi] = nil
+					curBudget -= 1
+					if curBudget < 0 or not stepBlock(bi, false, nil) then
+						exhausted = true
+						break
+					end
+				end
+				curBudget, curQ, curQTail, curInQ = nil, nil, 0, nil
+				if exhausted then
+					-- Preserve provably loop-invariant facts (registers never written, CALL-clobbered, or
+					-- REF-captured inside `comp`) while degrading all loop-modified registers to TOP.
+					local sccWritten, minCallA, sccRef = {}, math.huge, {}
+					for r in entryRef do
+						sccRef[r] = true
+					end
+					for _, bi in comp do
+						for idx = bFirst[bi], bLast[bi] do
+							local cur = instPcs[idx]
+							local j = X.origCode[cur]
+							local op = j.op
+							if op == OP.CALL or (op == OP.GETVARARGS and j.b == 0) then
+								if j.a < minCallA then
+									minCallA = j.a
+								end
+							elseif op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+								sccWritten[j.a] = true
+								local nups = closureNups[cur]
+								if nups > 0 then
+									local base = cur + j.size
+									for k = 1, nups do
+										local cap = X.origCode[base + k - 1]
+										if cap.a == 1 then
+											sccRef[cap.b] = true
+											sccWritten[cap.b] = true
+										end
+									end
+								end
+							elseif op == OP.FORNPREP or op == OP.FORNLOOP
+								or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT then
+								sccWritten[j.a], sccWritten[j.a + 1], sccWritten[j.a + 2] = true, true, true
+							elseif op == OP.FORGLOOP then
+								local nvars = bit32.band(j.aux or 0, 0xff)
+								sccWritten[j.a + 2] = true
+								for r = j.a + 3, j.a + 2 + nvars do
+									sccWritten[r] = true
+								end
+							else
+								local lo, hi = writeRange(j)
+								if lo and hi >= lo then
+									for r = lo, hi do
+										sccWritten[r] = true
+									end
+								end
+							end
+						end
+					end
+					local invSt = {}
+					if entrySt then
+						for r, v in entrySt do
+							if v and not sccWritten[r] and r < minCallA and not sccRef[r] then
+								invSt[r] = v
+							end
+						end
+					end
+					for _, bi in comp do
+						inState[bi], inRef[bi] = invSt, sccRef
+						local s1, s2 = bSucc1[bi], bSucc2[bi]
+						if s1 and sccOf[s1] ~= ci then
+							feedSucc(s1, invSt, sccRef, false)
+						end
+						if s2 and sccOf[s2] ~= ci then
+							feedSucc(s2, invSt, sccRef, false)
+						end
+					end
+				else
+					-- Record final converged capture/call facts once and propagate converged state to downstream SCCs
+					-- (killing defPcs written inside the loop body on SCC-exit edges).
+					for _, bi in comp do
+						if inState[bi] then
+							stepBlock(bi, true, sccDefs)
+						end
+					end
+				end
+			end
+		end
+		mustInProgress[X] = nil
+		local res = {
+			caps = if next(caps) ~= nil then caps else EMPTY_LIST,
+			calls = if next(calls) ~= nil then calls else EMPTY_LIST,
+		}
+		mustFlowCache[X] = res
+		return res
+	end
+	chunk.mustLocalCallPcs = function(p, mayBeLocal)
+		local flow = mustFlowOf(p, mayBeLocal)
+		return if flow then flow.calls else EMPTY_LIST
+	end
+	-- Sound reaching-definitions analysis for BQ4.1 Pass 2 (`upValueProtos` and `siteLiveProtos`): returns the set
+	-- of inlinable local-function proto IDs that can reach upvalue u of Q across all creation sites of Q (or live
+	-- local registers untouched across `[site.pc, site.endpc)` at each restored inline call site in X):
+	--   nil    = definitely no inlinable local function can reach u / site
+	--   number = singleton proto ID
+	--   table  = small set { [pid] = true, ... } (<= 8 protos)
+	--   true   = top / unknown (fail-closed on > 8 merged protos, failed structural CFG/capture checks,
+	--            cyclic-SCC budget exhaustion, cycle, depth > 8, or missing creator)
+	-- In Luau's compiler, an inlinable local function is bound only by NEWCLOSURE/DUPCLOSURE and propagated through
+	-- immutable MOVE/GETUPVAL aliases (plus conservative AND/OR/ANDK/ORK). Every other register-writing instruction
+	-- (CALL clearing r >= j.a per Luau's stack-frame ABI, FORGLOOP, NEWTABLE, DUPTABLE, GETIMPORT, GETGLOBAL,
+	-- GETTABLE*, CONCAT, LOAD*, arithmetic, etc.) kills prior local-function provenance. Mutated cells (CAPTURE REF,
+	-- cap.a == 1) are never constant-inlined by Luau, so mode-1 captures yield nil and are excluded from usedReg.
+	-- Standalone formal parameters (< numparams) never specialize a nested proto body; if an enclosing function IS
+	-- inlined, its call site emits an additional creator for Q carrying the actual argument, which unioning over all
+	-- entries of creators[Q.id] captures directly.
+	-- Structural checks validate instruction starts, child protos, CAPTURE payload counts/modes/register-and-upvalue
+	-- bounds, GETUPVAL bounds, explicit jump targets, and required fallthroughs before trusting absence (FASTCALL*
+	-- follows the compiler's paired-call convention, matching analysis.luau).
+	-- Uses reverse-BFS dead-block pruning (canReachCap), iterative Tarjan SCC decomposition in forward topological
+	-- order, read-relevant register filtering (usedReg), single-pass acyclic blocks, and per-SCC deduplicated FIFO
+	-- worklists with charged linear budgets and downstream-only poisoning (so an exhausting later loop never erases
+	-- already-converged targets in earlier SCCs), plus separate depth-degraded caches.
+	local flowCache, cappedFlowCache, upProtosCache, cappedUpCache, inProgress = {}, {}, {}, {}, {}
+	local UP_EMPTY = {}
+	local function valUnion(a, b)
+		if a == nil then
+			return b
+		elseif b == nil or a == b then
+			return a
+		elseif a == true or b == true then
+			return true
+		end
+		local out, n = {}, 0
+		if type(a) == "number" then
+			out[a], n = true, 1
+		else
+			for k in a do
+				out[k] = true
+				n += 1
+			end
+		end
+		if type(b) == "number" then
+			if not out[b] then
+				out[b] = true
+				n += 1
+			end
+		else
+			for k in b do
+				if not out[k] then
+					out[k] = true
+					n += 1
+				end
+			end
+		end
+		return if n > 8 then true else out
+	end
+	local function valSubset(src, dst)
+		if src == nil or dst == true or src == dst then
+			return true
+		elseif dst == nil or src == true then
+			return false
+		elseif type(src) == "number" then
+			return type(dst) == "table" and dst[src] == true
+		elseif type(dst) == "number" then
+			return false
+		end
+		for k in src do
+			if not dst[k] then
+				return false
+			end
+		end
+		return true
+	end
+	local upValueProtos
+	local function protoFlowOf(X, depth, siteMap, siteWritten)
+		local isSite = siteMap ~= nil
+		if not isSite then
+			local cached = flowCache[X]
+			if cached ~= nil then
+				return cached, false
+			end
+			local capCached = cappedFlowCache[X]
+			if capCached and capCached.depth <= depth then
+				return capCached.val, true
+			end
+		end
+		if depth > 8 or inProgress[X] then
+			return true, true -- cycle or deep nesting: fail closed without poisoning clean cache
+		end
+		inProgress[X] = true
+		local function failCorrupt()
+			inProgress[X] = nil
+			if not isSite then
+				flowCache[X] = true
+			end
+			return true, false
+		end
+		if X.sizecode == 0 then
+			inProgress[X] = nil
+			if not isSite then
+				flowCache[X] = EMPTY_LIST
+			end
+			return EMPTY_LIST, false
+		end
+		-- Pass 1: validate instruction starts, closure CAPTURE payload groups/modes/bounds, and GETUPVAL bounds.
+		local maxStack, xNups = X.maxstack, X.nups
+		local instPcs, nInst = {}, 0
+		local insStart, closureNext, closureNups, closurePid = {}, {}, {}, {}
+		local pc = 0
+		while pc < X.sizecode do
+			local j = X.origCode[pc]
+			if not j or j.op == OP.CAPTURE then
+				return failCorrupt()
+			end
+			insStart[pc] = true
+			nInst += 1
+			instPcs[nInst] = pc
+			local op = j.op
+			if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+				local pid = if op == OP.NEWCLOSURE then X.p[j.d] else (X.k[j.d] and X.k[j.d].proto)
+				local child = pid and chunk.protos[pid]
+				if not child then
+					return failCorrupt()
+				end
+				local nups = child.nups
+				local base = pc + j.size
+				for k = 0, nups - 1 do
+					local cap = X.origCode[base + k]
+					if not cap or cap.op ~= OP.CAPTURE then
+						return failCorrupt()
+					end
+					if cap.a == 0 or cap.a == 1 then
+						if cap.b < 0 or cap.b >= maxStack then
+							return failCorrupt()
+						end
+					elseif cap.a == 2 then
+						if cap.b < 0 or cap.b >= xNups then
+							return failCorrupt()
+						end
+					else
+						return failCorrupt()
+					end
+				end
+				local nx = base + nups
+				closureNext[pc], closureNups[pc], closurePid[pc] = nx, nups, pid
+				pc = nx
+			else
+				if op == OP.GETUPVAL and (j.b < 0 or j.b >= xNups) then
+					return failCorrupt()
+				end
+				pc += j.size
+			end
+		end
+		if pc ~= X.sizecode or not insStart[0] then
+			return failCorrupt()
+		end
+		if isSite then
+			for spc in siteMap do
+				if not insStart[spc] then
+					return failCorrupt()
+				end
+			end
+		end
+		-- Pass 2: validate all explicit jump targets and required fallthroughs, and mark block leaders.
+		local leaders = { [0] = true }
+		for idx = 1, nInst do
+			local ipc = instPcs[idx]
+			local j = X.origCode[ipc]
+			local op = j.op
+			local nx = closureNext[ipc] or (ipc + j.size)
+			local t = jumpTarget(j)
+			if t ~= nil then
+				if not insStart[t] then
+					return failCorrupt()
+				end
+				leaders[t] = true
+				if nx < X.sizecode then
+					leaders[nx] = true
+				end
+			elseif op == OP.RETURN then
+				if nx < X.sizecode then
+					leaders[nx] = true
+				end
+			end
+			local noFall = op == OP.JUMP or op == OP.JUMPX or op == OP.JUMPBACK or op == OP.RETURN
+				or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT
+				or (op == OP.LOADB and j.c ~= 0)
+			if not noFall and (nx >= X.sizecode or not insStart[nx]) then
+				return failCorrupt()
+			end
+		end
+		-- Build basic blocks (ascending PC order), word counts, successors, and reverse predecessors.
+		local bFirst, bLast, bWords, bSucc1, bSucc2, bPred, bHasTarget, blockOf = {}, {}, {}, {}, {}, {}, {}, {}
+		local nBlocks = 0
+		for idx = 1, nInst do
+			local ipc = instPcs[idx]
+			if leaders[ipc] then
+				nBlocks += 1
+				bFirst[nBlocks] = idx
+				bPred[nBlocks] = {}
+				blockOf[ipc] = nBlocks
+			end
+			bLast[nBlocks] = idx
+			if isSite then
+				if siteMap[ipc] then
+					bHasTarget[nBlocks] = true
+				end
+			else
+				local nups = closureNups[ipc]
+				if nups and nups > 0 then
+					bHasTarget[nBlocks] = true
+				end
+			end
+		end
+		for bi = 1, nBlocks do
+			local startPc = instPcs[bFirst[bi]]
+			local lpc = instPcs[bLast[bi]]
+			local j = X.origCode[lpc]
+			local op = j.op
+			local nx = closureNext[lpc] or (lpc + j.size)
+			bWords[bi] = nx - startPc
+			local t = jumpTarget(j)
+			local noFall = op == OP.JUMP or op == OP.JUMPX or op == OP.JUMPBACK or op == OP.RETURN
+				or op == OP.FORGPREP or op == OP.FORGPREP_INEXT or op == OP.FORGPREP_NEXT
+				or (op == OP.LOADB and j.c ~= 0)
+			local s1, s2 = nil, nil
+			if t ~= nil then
+				s1 = blockOf[t]
+				if not s1 then
+					return failCorrupt()
+				end
+			end
+			if not noFall then
+				local sf = blockOf[nx]
+				if not sf then
+					return failCorrupt()
+				end
+				if not s1 then
+					s1 = sf
+				elseif sf ~= s1 then
+					s2 = sf
+				end
+			end
+			bSucc1[bi], bSucc2[bi] = s1, s2
+			if s1 then
+				table.insert(bPred[s1], bi)
+			end
+			if s2 then
+				table.insert(bPred[s2], bi)
+			end
+		end
+		-- Reverse BFS from blocks containing query targets (capturing closures or restored sites) so
+		-- irrelevant post-target suffixes cannot spend worklist budget.
+		local canReachCap, rQueue, rHead, rTail = {}, {}, 1, 0
+		for bi = 1, nBlocks do
+			if bHasTarget[bi] then
+				canReachCap[bi] = true
+				rTail += 1
+				rQueue[rTail] = bi
+			end
+		end
+		while rHead <= rTail do
+			local curB = rQueue[rHead]
+			rHead += 1
+			for _, pred in bPred[curB] do
+				if not canReachCap[pred] then
+					canReachCap[pred] = true
+					rTail += 1
+					rQueue[rTail] = pred
+				end
+			end
+		end
+		if not canReachCap[1] then
+			inProgress[X] = nil
+			if not isSite then
+				flowCache[X] = EMPTY_LIST
+			end
+			return EMPTY_LIST, false
+		end
+		-- Iterative Tarjan SCC decomposition from entry block 1 over the canReachCap subgraph.
+		-- Emits sccs[1..nScc] in reverse topological order (so ci = nScc..1 is exact forward topological order)
+		-- and visits only blocks that are both forward-reachable from 1 and backward-reachable from a target.
+		local disc, low, onStack, tStack, tsn = {}, {}, {}, {}, 0
+		local sccs, nScc, sccOf, timer = {}, 0, {}, 0
+		local dfsNode, dfsStep, dn = { 1 }, { 0 }, 1
+		while dn > 0 do
+			local u, step = dfsNode[dn], dfsStep[dn]
+			if step == 0 then
+				timer += 1
+				disc[u], low[u] = timer, timer
+				tsn += 1
+				tStack[tsn] = u
+				onStack[u] = true
+				dfsStep[dn] = 1
+			elseif step == 1 then
+				local s1 = bSucc1[u]
+				if s1 and canReachCap[s1] then
+					if not disc[s1] then
+						dfsStep[dn] = 2
+						dn += 1
+						dfsNode[dn], dfsStep[dn] = s1, 0
+					else
+						if onStack[s1] and disc[s1] < low[u] then
+							low[u] = disc[s1]
+						end
+						dfsStep[dn] = 3
+					end
+				else
+					dfsStep[dn] = 3
+				end
+			elseif step == 2 then
+				local s1 = bSucc1[u]
+				if low[s1] < low[u] then
+					low[u] = low[s1]
+				end
+				dfsStep[dn] = 3
+			elseif step == 3 then
+				local s2 = bSucc2[u]
+				if s2 and canReachCap[s2] then
+					if not disc[s2] then
+						dfsStep[dn] = 4
+						dn += 1
+						dfsNode[dn], dfsStep[dn] = s2, 0
+					else
+						if onStack[s2] and disc[s2] < low[u] then
+							low[u] = disc[s2]
+						end
+						dfsStep[dn] = 5
+					end
+				else
+					dfsStep[dn] = 5
+				end
+			elseif step == 4 then
+				local s2 = bSucc2[u]
+				if low[s2] < low[u] then
+					low[u] = low[s2]
+				end
+				dfsStep[dn] = 5
+			else
+				if low[u] == disc[u] then
+					nScc += 1
+					local comp = {}
+					while true do
+						local w = tStack[tsn]
+						tsn -= 1
+						onStack[w] = nil
+						sccOf[w] = nScc
+						table.insert(comp, w)
+						if w == u then
+							break
+						end
+					end
+					sccs[nScc] = comp
+				end
+				dn -= 1
+			end
+		end
+		-- Collect tracked registers inside retained SCC blocks:
+		-- - For capture queries (not isSite): only MOVE, AND[K], OR[K], and VAL CAPTURE (cap.a == 0) ever read
+		--   st[r] (CAPTURE REF carries no constant-inlinable provenance), so dead call-arg temps never enter st.
+		-- - For site-liveness queries (isSite): a dead local `local f = callee` passed to an inlined param wrapper
+		--   may have no remaining bytecode read, so track every register written by a closure/GETUPVAL/MOVE/AND/OR.
+		local usedReg, nUsed = {}, 0
+		local function markUsed(r)
+			if not usedReg[r] then
+				usedReg[r] = true
+				nUsed += 1
+			end
+		end
+		local seedClosureRegs, getUpvalPairs, capUpvalSet = nil, nil, nil
+		for ci = nScc, 1, -1 do
+			for _, bi in sccs[ci] do
+				for idx = bFirst[bi], bLast[bi] do
+					local ipc = instPcs[idx]
+					local j = X.origCode[ipc]
+					local op = j.op
+					if op == OP.MOVE or op == OP.ANDK or op == OP.ORK then
+						markUsed(j.b)
+						if isSite then
+							markUsed(j.a)
+						end
+					elseif op == OP.AND or op == OP.OR then
+						markUsed(j.b)
+						markUsed(j.c)
+						if isSite then
+							markUsed(j.a)
+						end
+					elseif op == OP.GETUPVAL then
+						getUpvalPairs = getUpvalPairs or {}
+						table.insert(getUpvalPairs, j)
+						if isSite then
+							markUsed(j.a)
+						end
+					elseif op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+						local pid = closurePid[ipc]
+						if pid and chunk.inlineUsers[pid] then
+							seedClosureRegs = seedClosureRegs or {}
+							table.insert(seedClosureRegs, j.a)
+							if isSite then
+								markUsed(j.a)
+							end
+						end
+						if not isSite then
+							local nups = closureNups[ipc]
+							if nups > 0 then
+								local base = ipc + j.size
+								for k = 0, nups - 1 do
+									local cap = X.origCode[base + k]
+									if cap.a == 2 then
+										capUpvalSet = capUpvalSet or {}
+										capUpvalSet[cap.b] = true
+									elseif cap.a == 0 then
+										markUsed(cap.b)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		local degraded = false
+		local xUps = {}
+		local function upOfX(u)
+			local v = xUps[u]
+			if v == nil then
+				local res, capped = upValueProtos(X, u, depth + 1)
+				if capped then
+					degraded = true
+				end
+				xUps[u] = if res == nil then UP_EMPTY else res
+				return res
+			end
+			return if v == UP_EMPTY then nil else v
+		end
+		local anySeed = false
+		if seedClosureRegs then
+			for _, r in seedClosureRegs do
+				if usedReg[r] then
+					anySeed = true
+					break
+				end
+			end
+		end
+		if not anySeed and capUpvalSet then
+			for u in capUpvalSet do
+				if upOfX(u) ~= nil then
+					anySeed = true
+					break
+				end
+			end
+		end
+		if not anySeed and getUpvalPairs then
+			for _, j in getUpvalPairs do
+				if usedReg[j.a] and upOfX(j.b) ~= nil then
+					anySeed = true
+					break
+				end
+			end
+		end
+		if not anySeed then
+			inProgress[X] = nil
+			if not isSite then
+				if degraded then
+					cappedFlowCache[X] = { depth = depth, val = EMPTY_LIST }
+					return EMPTY_LIST, true
+				end
+				flowCache[X] = EMPTY_LIST
+			end
+			return EMPTY_LIST, degraded
+		end
+		-- Solve SCCs in exact forward topological order (ci = nScc..1):
+		-- - Acyclic 1-block SCCs execute once (zero queue overhead, strictly linear).
+		-- - Cyclic SCCs run a local deduplicated FIFO queue with every pop, state copy/merge, instruction, and
+		--   CAPTURE/site slot charged against a per-SCC linear budget.
+		-- - Exhausting a cyclic SCC's budget poisons only that SCC and its downstream reachable SCCs (never
+		--   erasing converged targets in earlier or sibling SCCs).
+		local capVals = {}
+		local inState, sccPoisoned = { [1] = {} }, {}
+		local function poisonScc(ci, comp)
+			sccPoisoned[ci] = true
+			for _, bi in comp do
+				if bHasTarget[bi] then
+					for idx = bFirst[bi], bLast[bi] do
+						local ipc = instPcs[idx]
+						if isSite then
+							if siteMap[ipc] then
+								capVals[ipc] = true
+							end
+						else
+							local nups = closureNups[ipc]
+							if nups and nups > 0 then
+								capVals[ipc] = true
+							end
+						end
+					end
+				end
+				local s1, s2 = bSucc1[bi], bSucc2[bi]
+				if s1 and sccOf[s1] and sccOf[s1] ~= ci then
+					sccPoisoned[sccOf[s1]] = true
+				end
+				if s2 and sccOf[s2] and sccOf[s2] ~= ci then
+					sccPoisoned[sccOf[s2]] = true
+				end
+			end
+		end
+		local curBudget, curCi, curQ, curQTail, curInQ = nil, 0, nil, 0, nil
+		local function feedSucc(target, st)
+			if not target or not sccOf[target] then
+				return true
+			end
+			if curBudget then
+				curBudget -= 1
+				if curBudget < 0 then
+					return false
+				end
+			end
+			local dst = inState[target]
+			if not dst then
+				local copy = {}
+				for r, v in st do
+					copy[r] = v
+					if curBudget then
+						curBudget -= 1
+						if curBudget < 0 then
+							return false
+						end
+					end
+				end
+				inState[target] = copy
+				if curQ and sccOf[target] == curCi and not curInQ[target] then
+					curQTail += 1
+					curQ[curQTail] = target
+					curInQ[target] = true
+				end
+			else
+				local grew = false
+				for r, v in st do
+					if curBudget then
+						curBudget -= 1
+						if curBudget < 0 then
+							return false
+						end
+					end
+					local dv = dst[r]
+					if not valSubset(v, dv) then
+						dst[r] = valUnion(dv, v)
+						grew = true
+					end
+				end
+				if grew and curQ and sccOf[target] == curCi and not curInQ[target] then
+					curQTail += 1
+					curQ[curQTail] = target
+					curInQ[target] = true
+				end
+			end
+			return true
+		end
+		local function stepBlock(bi)
+			local st = {}
+			for r, v in inState[bi] do
+				st[r] = v
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+			end
+			for idx = bFirst[bi], bLast[bi] do
+				if curBudget then
+					curBudget -= 1
+					if curBudget < 0 then
+						return false
+					end
+				end
+				local cur = instPcs[idx]
+				if isSite and siteMap[cur] then
+					local written = siteWritten[cur]
+					local acc = capVals[cur]
+					if acc ~= true then
+						for r, v in st do
+							if curBudget then
+								curBudget -= 1
+								if curBudget < 0 then
+									return false
+								end
+							end
+							if not (written and written[r]) then
+								acc = valUnion(acc, v)
+								if acc == true then
+									break
+								end
+							end
+						end
+						capVals[cur] = acc
+					end
+				end
+				local j = X.origCode[cur]
+				local op = j.op
+				if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
+					local pid = closurePid[cur]
+					if usedReg[j.a] then
+						st[j.a] = if pid and chunk.inlineUsers[pid] then pid else nil
+					end
+					if not isSite then
+						local nups = closureNups[cur]
+						if nups > 0 then
+							local row = capVals[cur]
+							local base = cur + j.size
+							for k = 1, nups do
+								if curBudget then
+									curBudget -= 1
+									if curBudget < 0 then
+										return false
+									end
+								end
+								local cap = X.origCode[base + k - 1]
+								local cv = if cap.a == 2 then upOfX(cap.b) elseif cap.a == 0 then st[cap.b] else nil
+								if cv ~= nil then
+									if not row then
+										row = {}
+										capVals[cur] = row
+									end
+									row[k] = valUnion(row[k], cv)
+								end
+							end
+						end
+					end
+				else
+					local nextVal = nil
+					if usedReg[j.a] then
+						if op == OP.MOVE or op == OP.ANDK or op == OP.ORK then
+							nextVal = st[j.b]
+						elseif op == OP.GETUPVAL then
+							nextVal = upOfX(j.b)
+						elseif op == OP.AND or op == OP.OR then
+							nextVal = valUnion(st[j.b], st[j.c])
+						end
+					end
+					-- CALL A, B, C uses base + A as the callee's stack frame, so Luau's compiler never keeps a live
+					-- local at r >= A across CALL; clearing st[r] for r >= A kills both call results and dead arg temps.
+					if op == OP.CALL then
+						for r in st do
+							if r >= j.a then
+								st[r] = nil
+							end
+						end
+					else
+						local lo, hi = writeRange(j)
+						if lo and hi >= lo then
+							for r = lo, hi do
+								st[r] = nil
+							end
+						end
+					end
+					if nextVal ~= nil then
+						st[j.a] = nextVal
+					end
+				end
+			end
+			if not feedSucc(bSucc1[bi], st) then
+				return false
+			end
+			return feedSucc(bSucc2[bi], st)
+		end
+		local budgetScale = math.max(32, nUsed * 8)
+		for ci = nScc, 1, -1 do
+			local comp = sccs[ci]
+			if sccPoisoned[ci] then
+				poisonScc(ci, comp)
+				continue
+			end
+			local isCyclic = #comp > 1 or bSucc1[comp[1]] == comp[1] or bSucc2[comp[1]] == comp[1]
+			if not isCyclic then
+				local bi = comp[1]
+				if inState[bi] then
+					curBudget, curCi, curQ, curQTail, curInQ = nil, ci, nil, 0, nil
+					stepBlock(bi)
+				end
+			else
+				local sccWords = 0
+				for _, bi in comp do
+					sccWords += bWords[bi]
+				end
+				local q, qHead, inQueue = {}, 1, {}
+				curBudget, curCi, curQ, curQTail, curInQ = math.max(256, sccWords * budgetScale), ci, q, 0, inQueue
+				for k = #comp, 1, -1 do
+					local bi = comp[k]
+					if inState[bi] then
+						curQTail += 1
+						q[curQTail] = bi
+						inQueue[bi] = true
+					end
+				end
+				local exhausted = false
+				while qHead <= curQTail do
+					local bi = q[qHead]
+					q[qHead] = nil
+					qHead += 1
+					inQueue[bi] = nil
+					curBudget -= 1
+					if curBudget < 0 or not stepBlock(bi) then
+						exhausted = true
+						break
+					end
+				end
+				if exhausted then
+					poisonScc(ci, comp)
+				end
+			end
+		end
+		inProgress[X] = nil
+		if not isSite then
+			if degraded then
+				cappedFlowCache[X] = { depth = depth, val = capVals }
+				return capVals, true
+			end
+			flowCache[X] = capVals
+		end
+		return capVals, degraded
+	end
+	upValueProtos = function(Q, u, depth)
+		local row = upProtosCache[Q]
+		if row then
+			local cached = row[u]
+			if cached ~= nil then
+				return if cached == UP_EMPTY then nil else cached, false
+			end
+		end
+		local capRow = cappedUpCache[Q]
+		if capRow then
+			local entry = capRow[u]
+			if entry and entry.depth <= depth then
+				return if entry.val == UP_EMPTY then nil else entry.val, true
+			end
+		end
+		if depth > 8 then
+			return true, true
+		end
+		local res, anyCapped = nil, false
+		local cr = creators[idOf[Q]]
+		if not cr or #cr == 0 then
+			res = true
+		else
+			for _, site in cr do
+				local cap = site.caps[u + 1]
+				if not cap then
+					res = true
+					break
+				end
+				local flow, capped = protoFlowOf(site.X, depth)
+				if capped then
+					anyCapped = true
+				end
+				if flow == true then
+					res = true
+					break
+				end
+				local cRow = flow[site.pc]
+				if cRow == true then
+					res = true
+					break
+				elseif cRow and cRow[u + 1] ~= nil then
+					res = valUnion(res, cRow[u + 1])
+					if res == true then
+						break
+					end
+				end
+			end
+		end
+		local stored = if res == nil then UP_EMPTY else res
+		if anyCapped then
+			if not capRow then
+				capRow = {}
+				cappedUpCache[Q] = capRow
+			end
+			capRow[u] = { depth = depth, val = stored }
+			return res, true
+		end
+		if not row then
+			row = {}
+			upProtosCache[Q] = row
+		end
+		row[u] = stored
+		return res, false
+	end
+	-- Sound per-site local-register liveness query for BQ4.1 Pass 2: returns a map { [site.pc] = val } (or true
+	-- if X fails structural checks) giving the set of inlinable local-function proto IDs that can reach a register
+	-- at site.pc AND are not overwritten anywhere inside [site.pc, site.endpc).
+	-- In Luau's compiler, passing a callee to an inlined parameter-calling wrapper W only specializes W's parameter
+	-- when the argument is an immutable local in X (assigned == false), which occupies a fixed stack slot reg(f)
+	-- below regtop throughout the call: reg(f) holds callee at site.pc and is never overwritten by [site.pc, site.endpc).
+	-- Note: `local a = apply; local q = apply(weight, x)` and `local a = apply; local q = unrelated(a, weight, x)`
+	-- compile to byte-identical 686-byte O2g1 bytecode (O2 depth 7, O1 depths 8 vs 9). For sites containing an
+	-- uninlined CALL to an inlinable local closure (`bqSiteCallsLocalClosure`), Pass 2 retains the restoration
+	-- because the current no-inline fallback prints `weight(x)` directly, which O2 re-inlines (breaking same-config
+	-- O2 depth 7 -> 6 on both twins). Non-pure wrappers (e.g. `fn(a, b) + 8`, `print(...)`) are excluded by
+	-- `bqParamCallForcesLine` because Pass 1 already catches their emitted work.
+	chunk.siteLiveProtos = function(X, sites)
+		local siteMap, siteWritten = {}, {}
+		for _, site in sites do
+			local spc = site.pc
+			siteMap[spc] = true
+			local written = siteWritten[spc]
+			if not written then
+				written = {}
+				siteWritten[spc] = written
+			end
+			for q = spc, site.endpc - 1 do
+				local j = X.origCode[q]
+				if j then
+					local lo, hi = writeRange(j)
+					if lo and hi >= lo then
+						for r = lo, hi do
+							written[r] = true
+						end
+					end
+				end
+			end
+		end
+		return (protoFlowOf(X, 0, siteMap, siteWritten))
 	end
 end
 
