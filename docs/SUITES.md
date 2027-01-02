@@ -16,6 +16,7 @@ both branches' case moves and provenance edits by case name, then rerun the comm
 | `style.luau` | Normal readability and behavior |
 | `style_forced.luau` | S019 forced readability, regex/count assertions and behavior |
 | `modules/regress_modules.luau` | CK, CL and CLG behavior with module fixtures |
+| `frames_f0b.luau` | F0 / F0b frame-identity cases; gated except O2g0 normal/roblox, owner interim O2g0 exception (`frames_f0b_gate.py`) |
 | `regress_r19n2.luau` | Separate exposure test; see below |
 | `open_bugs.luau` | Non-gating ledger reproducers, multiline BT case, `fuzz_r5` reductions and promotion probes for #236 and #237 |
 | `style_pending_decision.luau` | Paired expectations; not gated |
@@ -123,9 +124,17 @@ Both are optional and independently applicable. Modes are whitespace-separated `
 
 `tests/held_guards.luau` preserves cases from after the k55 snapshot:
 five RV_AOD register-pressure cases (k62), twelve large control-flow cases
-G04–G15 (k67), and fifteen DL and R4A_NEW23 cases (k74).
+G04–G15 (k67), fifteen DL and R4A_NEW23 cases (k74), and thirteen repeated-
+creation closure-identity counterparts (`DL_IDENT_*`, `DLR_IDENT_*`,
+`DLP_IDENT_*`, v17.1 PR F) verifying `rawequal` identity across `normal`,
+`forced`, and `roblox`.
 The two R4A_NEW23 programs also have gated ledger copies under their `DL_` names.
 The other thirteen DL, DLR and DLP fixtures remain deferred.
+Unlike these ungated held guards, `tests/frames_f0b.luau` is actively gated in
+both PR CI (`ci.yml` `lint`) and `gate.yml` (`frames_f0b_gate.py`): all 250
+non-exception cells (240 non-`O2g0` plus 10 `forced` `O2g0`) must pass and all
+20 `O2g0` `normal`/`roblox` cells must fail strictly with `mismatch` (an
+unexpected pass fails the gate to trigger promotion into `regress.d`).
 Since #58 threads every long-jump trampoline, G04–G07, G11, G14 and G15 are
 structured instead of printed as a state machine. They stay held rather than
 gated: each compiles to 130–166 KB of bytecode per configuration, so gating all
@@ -140,8 +149,9 @@ after the padding. Run `style_r1.py` on this file to check for state machines.
 Run `python tests/style_r1.py builds/LuauDecompiler_v17_wip.luau tests/regress.d/0058-trampolined-generic-loops.luau`
 to check the return and loop variants' readability directives as well.
 
-[`HELD_GUARDS.tsv`](HELD_GUARDS.tsv) maps each case to its step, merge,
-producer filename and SHA-256 of the entire original producer file.
+[`HELD_GUARDS.tsv`](HELD_GUARDS.tsv) maps each of the 32 original pre-PR-F held
+cases to its step, merge, producer filename and SHA-256 of the entire original
+producer file (the 13 `*_IDENT_*` counterparts were authored directly in PR #53).
 
 Like `open_bugs.luau`, this file runs only on request. It adds no gate
 exceptions. The `held-guards` artifact from the [k55 comparison](https://github.com/oinkskibidi/luau-decompiler/actions/runs/50614168325)

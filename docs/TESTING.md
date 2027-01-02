@@ -282,6 +282,142 @@ Cross runs ignore `known` and report keys like
 - For forced-mode O0-to-optimized R19 constructors, see the
   [non-gating exception in SUITES.md](SUITES.md#adding-regression-cases) (#14).
 
+**Call-site no-inline guard `(nil or f)(args)` & O2g0 interim exception.**
+Where bytecode keeps a real `CALL` to an immutable local function (or immutable
+alias) either on an owner-attributed inlined line at g1/g2 (optimized input) or
+as an external call to a self-recursive local function at g0–g2, the printer
+emits `(nil or f)(args)` (wrapped in `do ... end` at statement start by
+`guardLine`) so recompiling at O2 preserves the call frame without breaking
+`DUPCLOSURE` closure identity (`rawequal`).
+- **O2g0 non-recursive interim exception (owner decision pending on measured
+  breadth; fix planned in a follow-up g0 trigger or v17.2):** At O2g0 (no line
+  information), non-recursive higher-order inlined call sites remain unguarded
+  (unchanged vs `main`):
+  - Focused cases (`tests/frames_f0b.luau`): 2/18 (`F0`) + 8/72 (`F0b`),
+    frame-depth only (owner-accepted scope);
+  - Measured generator breadth (O2g0 fails; pending explicit owner decision
+    before v17.1 promotion): `inline_hunt 1–500`: `v16j = 17`, `main = 452`,
+    PR F = `452` (~87% higher-order O2g0 frame loss vs `v16j`, unchanged by
+    PR #53); `inline_hunt_alias 1–300`: `v16j = 9`, `main = 268`, PR F = `268`;
+    `inline_hunt_p4 1–300`: `v16j = 10`, `main = 268`, PR F = `268`.
+- **Minified (one-line) readability residual (open promotion item):**
+  - On normal multi-line suite inputs (`tests/regress.luau`, `tests/style.luau`,
+    `tests/regress.d/*.luau`), non-self-recursive O1 calls have 0 extra guards
+    vs `main` (in `tests/frames_f0b.luau`, four dynamically self-passed `f(f)`
+    `DF_call_1L__*` cases also emit an O1 guard on the shared single-line
+    helper).
+  - On one-line (minified) inputs, removing the Step 4 body-copy heuristic
+    eliminates the helper-count cliff (`N=20` O1g1 = `0`, `N=160` O2g1 = `0`,
+    `R029_deep_call_accumulator` one-line = `0`), dynamic-callee tracking is
+    scoped to concrete proto IDs (`dynTrie`), live `CAPTURE REF` cells are
+    scoped to `[CAPTURE REF, CLOSEUPVALS]` (`S40`), and path-1 alias detection
+    uses `aliasDynPcs` (Variant C, `V10-1`) so dead `do`/`for` register reuse
+    and unrelated helpers stay unwrapped. On 150 `fuzz_r2` seeds
+    (`3600000..3600149`, classifying `(nil or NAME)` as self-recursive iff
+    `NAME` matches generator recursion names `rec<N>`):
+    - one-line `O1g1`: `0/150` programs (`0` non-recursive guards; `0`
+      behaviour fails);
+    - one-line `O2g1`: `0/150` programs (`0` non-recursive guards; `0`
+      behaviour fails);
+    - original multi-line `O1g1`: `0/150` non-recursive (`0` behaviour fails);
+    - original multi-line `O2g1`: `2/150` programs (`4` non-recursive guards on
+      seeds `3600022` `find4` and `3600098` `find7`, non-recursive helpers in a
+      multret argument position; `0` behaviour fails).
+- **Other documented limits (not regressions vs `v16j` or `main`):**
+  - Second-generation round-tripping of a *non-recursive* guarded own-line call
+    (`(nil or f)(x)` recompiled at O2 produces bytecode byte-identical to plain
+    `f(x)` compiled at O1, so no bytecode witness distinguishes it on a second
+    decompile; self-recursive guards remain idempotent across round trips).
+  - Fully single-line inline-depth-5 chains fail O2g0–g2 identically on `v16j`
+    and `main` and are tracked for F2 / v17.2. Five exact repros are committed
+    in `tests/open_bugs.luau` (`PRF_OPEN_B5_1LINE_CHAIN`,
+    `PRF_OPEN_SONNET_V5_B1`, `PRF_OPEN_ASTRA_V6_B9_LEN`,
+    `PRF_OPEN_ASTRA_V6_B9_UNM`, `PRF_OPEN_ASTRA_V6_B10_PREFIX28`); additional
+    Sonnet v6 `B3` variants (`H1`/`H2`/`H4`/`H11`/`H12`) share the same limit
+    (`B9`, `B10`, and `H1`/`H2`/`H4` are moot because the Step 4 body-copy
+    heuristic was removed).
+  - Additional documented non-regression limits tracked for F2 / v17.2 (0
+    regressions, 0 contract losses, and 0 `READ-WORSE` across the 12,488-case
+    external ratchet vs `v16j`/`main`/`v8–v15h`; **Opus-approved Option (b1)
+    C39 architecture (`v15i`):** built cleanly on `v14b`/`v15b` without the
+    `v15c–v15h` `STORE_V` whole-body verifier, using a compact `V15I` helper
+    table (`printer` peak locals 178/200, 0 closure-sharing changes, 18,006/0
+    suite `textcmp` identical vs both `v14b` and `v15b`): G1 `p0`/`p1`
+    parameter distinction + `capConstAt`/`regSingleConst`, G2 extra-return
+    exact line/op matching (including O2-fused `AND`/`OR`), `outerMuts`/
+    `callMuts`/`outerLogicMuts`/`outerMoveMuts` with guarding-branch and
+    preceding-store verification (Opus F2/B5), `msEnds` empty-callee CONTRACT
+    handling, `destLifetimeClean` foreign-line temp-`MOVE` fix (`OC38_VW3_*_wcall`),
+    and closed-world ordered contiguous event-sequence verification (`bigWin`)
+    for promoted 33..80-word branchy non-`CALL` producers covering stores,
+    outer-local write values/diamonds/tables (Opus F1/F4/F4b), early returns,
+    atomic all-or-nothing `p1`-branch blocks (Opus F6a/F6b), and computed-temp
+    wildcard binding `> dest` (Opus F8), all O(1)-indexed by rarest key/token):
+    - **Pure GAPs (347 cells across 169 distinct programs in the 12,488-case
+      external ratchet; fail on `v16j`, `main`, and all PR #53 heads):** 3
+      legacy cells (`PRF_OPEN_INFO_DYN_ONLY_REASSIGN` O2g1 in
+      `tests/open_bugs.luau` and `OV11_sibling_producer_upval_ml` O2g1/O2g2),
+      36 `PM_*` and 72 `PX_*` multi-line bare/sibling matrix cells, 6 O2 cells
+      across `OC31_B45CAP_{dup_inner_loop,top_dup_mkcap}_IDENT_`, 5 cells of
+      `OC31_B45V16_print_later_capture_IDENT_`, 9 C32 GAP cells
+      (`OC32_F1_move_alias_cap` ×6 and `OC32_F1_noloop_cap` ×3), 208 C38 GAP cells (`OC38_*`/`OC38b_*`), and 8 C39b
+      GAP cells (`OC39b_{B4_mov,B4_ifw,F2mov,F3kf}_nl_ident`). Separately,
+      Astra `B46` (forced-mode `DUPCLOSURE` sharing of a recursive closure with
+      an additional stable VAL capture) is a pre-existing forced-mode GAP on
+      all builds including `v16j` (normal mode passes on PR #53 via
+      `B36`/`B45`).
+    - **Soft-ref `HEAD-LOSS` (365 cells across 162 distinct programs in the
+      12,488-case external ratchet; fail on `main` and all HARD refs
+      `v8–v15h`, passing only on rejected soft-ref builds or `v16j` alone):**
+      112 external matrix cells (`PM_*`/`PX_*`), 15 non-matrix soft-ref cells
+      (`PRF_OPEN_SV10_V1_CAVEAT_REAL_REASSIGN`, `B26`, `B24`, `OV11_*`,
+      `AV12E_R3a`), 20 `v4`-only `OC34_KL_*` cells, 25 pre-existing `v16j`-only
+      `OC31_B45V16_*` cells, 47 C32 `SOFT_FOR {v16j}` `OC32_F1_*` cells, 10
+      C36 `SOFT_FOR {v16j}` oversized `OC36_BW_*` (`> 80` words) cells, 30
+      C37 `v4`-only `OC37_{VJ,FL,PG}_*` cells, 100 C38 `OC38_*`/`OC38b_*`
+      soft-ref cells (including `OC38_D2M` 28 cells, reduced from 52 on `v15h`),
+      and 6 C39b `v4`-only `OC39b_{B4_mov,B4_ifw,F2mov}_1l_ident` cells. All
+      117 historical v11 `CONTRACT` cells, all `B31–B45`/`R1–R6`/`S57–S71`
+      fixes, all C31–C39 identity fixes (`OC35_BIG`, `OC38`, `OC38b`, `OC39`,
+      `OC39b`, `OC39c *_LIVE`), and all 14 censuses (`9,800` producers, `9,643`
+      full-pass, `0` regressions vs any head `v14b..v15h`) pass cleanly, with
+      representative pins committed in `tests/test_ci_tools.py`.
+    - **Accepted O1/O2 readability ceilings (C13–C39; 9,412 `READ-ACCEPTED`
+      cells across the 12,488-case ratchet; distinct from soft-ref `HEAD-LOSS`
+      above):**
+      - **Opus-approved Option (b1) C39 readability bend (explicitly disclosed
+        loss):** `CEILG_C39` accepts 6,848 synthetic one-line twin cells across
+        2,169 names (57 families, `6,732` at 20, `100` at 40, `16` at 60;
+        `5,792` pre-existing on `v14b` vs `v13`) at `min(v14b, v15b)` ceilings,
+        reversing C32 G3 / C33 H2 / C34 OM/NB / C35 NB4/RB2 / C36 P1O / C37 CC
+        / C38 twin ceilings in exchange for removing the ~3,800-line `STORE_V`
+        whole-body verifier, recovering 1,113+ identity cells and 363 census
+        producers, and eliminating 63 O(N^2) timing regressions (up to 26× on
+        `v15h`) with zero behavioural impact; `CEILG_C39B` (230 names / 856
+        cells) adds only code-identical (RAW/OPS) twins and pre-existing
+        `min(v14b, v15b)` ceilings while keeping all new `v15i` F1/F2/F3/F4/
+        F4b/F6a/F6b/F8/B4/B5/B6 non-identical twins strictly at 0.
+      - Earlier accepted ceilings: exact callee-scoped O1 ceilings (`C13`–`C37`
+        `CEILG`), O2 frame-preservation guards (`SV10_V1_for_loop` = 1,
+        `OV11_for_loop_empty_x20` = 20, C15), byte-/code-identical O1/O2 and
+        g1/g2 producer-alias twins (`C16`/`C16b`/`C17`/`C18`/`C18O2`/`C18G1`/
+        `C18G2`/`C28`/`C30`–`C38`), C36 `C18U` upvalue-order ceiling (4 O2
+        cells), and C37 `SW` swap-equivalence acceptance (21 names).
+      - **Timing verification (Opus C39 bar):** across all 156 `time_sweep`
+        families at `n = 1024 -> 2048` (`REPS = 3`), worst `v15i / v14b` is
+        `1.11×` (`0` rows `> 1.25×`, `0` growth deltas `> +0.3`, `tblk.*`
+        `0.98–1.00× v14b`, `and.g` `1.03×`, `or.g` `1.05×`, `andor.g` `1.05×`);
+        across all 36 `time38` specs at `n = 2048`, worst `v15i / v14b` is
+        `1.13×` (`vdm_qd = 728 ms` vs `643 ms`; `S67`/`S68`/`S70` are
+        `0.48–0.65× v14b`, `extra_qd2 = 1.08×`).
+      - Multi-line, header-line, closing-`end`-line, pre-producer PC-order,
+        non-returned-capture, two-producer disjoint-capture, `ANDK`/`ORK` and
+        `AND`/`OR` left-operand return controls, and all F1–F8 / `VW3_wcall`
+        non-identical twin controls stay `0`.
+  - Short unrolled creation loops that duplicate a `DUPCLOSURE` at two distinct
+    lexical sites (`S5`) remain a pre-existing O2 limitation tracked separately
+    from single-site R23 closure sharing.
+
 Below seed 500000, `fuzz_r4` cycles through the original six families: compound proxy writes with protected
 errors, coroutine resume/yield with nil-bearing tuples, interpolation with
 effectful conversions, overlapping moves in sparse arrays, more than 256

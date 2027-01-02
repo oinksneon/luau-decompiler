@@ -163,8 +163,10 @@ function Printer:closure(e, fctx, header, selfMethod, rename)
 	-- The wrapper gives captured registers in valRegs fresh names below.
 	local proto = self.chunk.protos[e.proto]
 	local djName = proto and proto.lines and proto.debugname
+	local djSafeSelf = nil
 	if djName then
 		local roots = {}
+		local nonSelfRoots = {}
 		for n, c in e.caps do
 			local name
 			if c.kind ~= "reg" then
@@ -173,9 +175,27 @@ function Printer:closure(e, fctx, header, selfMethod, rename)
 				local v = fctx:lookup(c.r)
 				name = v and v.name
 			end
-			roots[n] = name and string.match(name, "^[^.]+")
+			local root = name and string.match(name, "^[^.]+")
+			roots[n] = root
+			if not (c.kind == "reg" and not c.ref and (e.dest == nil or e.dest == c.r)) then
+				nonSelfRoots[n] = root
+			end
 		end
 		if djName == "_" or not FuncCtx.new(self, proto, fctx, roots):canShadow(djName, true) then
+			-- Astra B45 (forced mode): even when the chunk references a global with the same name
+			-- (e.g. outer `print(1)` while `proto` is a recursive `local function print`), `djName`
+			-- is safe inside the dispatch wrapper if `proto` itself (and its descendants) does not
+			-- read/write that global and no non-self capture uses `djName`.
+			if isIdent(djName) and djName ~= "_" and not AVOID[djName]
+				and not self:protoUsesGlobal(proto, djName) then
+				local conflict = false
+				for _, rn in nonSelfRoots do
+					if rn == djName then conflict = true; break end
+				end
+				if not conflict then
+					djSafeSelf = djName
+				end
+			end
 			djName = nil
 		end
 	end
@@ -214,12 +234,13 @@ function Printer:closure(e, fctx, header, selfMethod, rename)
 	local packed = fctx.dispatchSpill or (fctx.dispatchLocals and fctx.dispatchLocals + #valRegs > 200)
 	local args, params = {}, {}
 	local selfName = nil
+	local selfPreferred = djName or djSafeSelf
 	fctx:pushScope(true) -- v16k read2: these are wrapper parameters, not caller locals (R2).
 	fctx.indent += 1
-	if djName then
+	if selfPreferred then
 		-- Reserve the name before allocating capN, capboxN or the packed record.
-		fctx.counts[djName] = (fctx.counts[djName] or 0) + 1
-		table.insert(fctx.scopes[#fctx.scopes].names, djName)
+		fctx.counts[selfPreferred] = (fctx.counts[selfPreferred] or 0) + 1
+		table.insert(fctx.scopes[#fctx.scopes].names, selfPreferred)
 	end
 	local capRecord = nil
 	if packed then
@@ -231,7 +252,7 @@ function Printer:closure(e, fctx, header, selfMethod, rename)
 		-- v16k fix_k (AP): only a closure made in r refers to itself through r; one made elsewhere and moved into r
 		-- (MOVE coalescing) captured r's previous value
 		if r == targetReg and not boxed[r] and (e.dest == nil or e.dest == r) then
-			selfName = djName or fctx:uniqueName("self_fn")
+			selfName = selfPreferred or fctx:uniqueName("self_fn")
 			fctx:declare(r, selfName)
 		else
 			local outer = nil
@@ -263,13 +284,25 @@ function Printer:closure(e, fctx, header, selfMethod, rename)
 			end
 		end
 	end
-	local inner = baseClosure(self, e, fctx, djName and ("local function " .. djName) or nil, selfMethod)
+	-- v17.1 PR F + Astra B36/B39/B45: emit `local function <selfName>` instead of split `local`/`=`
+	-- whenever `djName` succeeded, at g0 (no debug names, genuine DUPCLOSURE), OR when a named
+	-- self-recursive DUPCLOSURE captured itself by VAL (`e.dup` + `djSafeSelf` or `proto.debugname ~= nil`)
+	-- so recompilation preserves BOTH `DUPCLOSURE + CAPTURE VAL` sharing AND `debug.info(fn, "n")`!
+	-- Never convert a fresh `NEWCLOSURE` (`not e.dup`) into `DUPCLOSURE` (Astra B39).
+	local namedSelf = djName
+		or (selfName and e.dup and (not proto or not proto.lines or proto.debugname ~= nil) and selfName)
+		or nil
+	local splitNamedSelf = (not namedSelf) and selfName and proto and proto.lines and proto.debugname == selfName and selfName or nil
+	local inner = baseClosure(self, e, fctx, namedSelf and ("local function " .. namedSelf)
+		or (splitNamedSelf and ("function " .. splitNamedSelf) or nil), selfMethod)
 	fctx.indent -= 1
 	fctx:popScope()
 	local ind = string.rep("\t", fctx.indent)
 	local body
-	if djName then
-		body = ind .. "\t" .. inner .. "\n" .. ind .. "\treturn " .. djName
+	if namedSelf then
+		body = ind .. "\t" .. inner .. "\n" .. ind .. "\treturn " .. namedSelf
+	elseif splitNamedSelf then
+		body = ind .. "\tlocal " .. splitNamedSelf .. "\n" .. ind .. "\t" .. inner .. "\n" .. ind .. "\treturn " .. splitNamedSelf
 	elseif selfName then
 		body = ind .. "\tlocal " .. selfName .. "\n" .. ind .. "\t" .. selfName .. " = " .. inner .. "\n" .. ind .. "\treturn " .. selfName
 	else

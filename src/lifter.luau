@@ -2030,8 +2030,10 @@ local function liftClosure(self, i, A, op, p)
 		pc += 1
 	end
 	-- v16k fix_k (AP): dest = the register the closure is made in (a capture of it is a self-capture)
+	-- Astra B39: record whether the original opcode was DUPCLOSURE (`dup`) so B36 closure-sharing
+	-- only applies at genuine DUPCLOSURE sites and never converts a fresh NEWCLOSURE into DUPCLOSURE.
 	self:set(i, A, { t = "closure", proto = protoId, caps = caps, bindPc = bindPc, dest = A,
-		unusedHome = unusedHome, keepBinding = keepBinding })
+		dup = (op == OP.DUPCLOSURE) or nil, unusedHome = unusedHome, keepBinding = keepBinding })
 end
 
 function Lifter:fixedSetlistStmt(i, tbl, vals, grow)
@@ -2390,9 +2392,9 @@ function Lifter:lift1(i)
 		local last = B == 0 and i.mr or (A + B - 1)
 		if fn.t == "method" then
 			self:get(A + 1)
-			call = { t = "call", obj = fn.obj, method = fn.name, args = self:args(A + 2, last) }
+			call = { t = "call", obj = fn.obj, method = fn.name, args = self:args(A + 2, last), callPc = i.pc }
 		else
-			call = { t = "call", fn = fn, args = self:args(A + 1, last) }
+			call = { t = "call", fn = fn, args = self:args(A + 1, last), callPc = i.pc }
 			-- v16k fix-r4a: a builtin call (FASTCALL fallback): its function value is loaded after the arguments, in
 			-- the original and when the printed call is recompiled (evalOrder; regress R4A_C1)
 			call.fastcall = self:fastcallKind(i.pc)

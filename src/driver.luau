@@ -664,11 +664,26 @@ local function buildWebs(p)
 	-- v16i: also captures inside collapsed value regions (regress R056)
 	local refCaptured = refCapturedSet(p)
 	p.refCaptured = refCaptured
+	-- Opus N3 / Astra B31+S57: attribute each REF capture (`OP.CAPTURE REF` AND collapsed-region
+	-- `j.capRefs`) strictly to the web of that captured read in O(1) per capture (never scanning
+	-- `j.useDefs[r]` lists or marking unrelated VAL webs of the same register!).
+	-- Opus C31 F1: also track `otherCapWebs` (webs captured by ANY closure other than the
+	-- closure's own immediate self-capture, VAL or REF, including collapsed-region `capVals`/`capRefs`)
+	-- so `declareClosure` never wraps a later-captured closure in a reassigned `local f; do ...; f = orig end`.
+	local refCapWebs = nil
+	local otherCapWebs = nil
+	local curCloReg = nil
 	-- pc range (defs and uses) of every web, and the loops (backward jumps) of the function
 	local lo, hi = {}, {}
 	local back = {}
 	for _, j in p.insns do
 		local jpc = j.pc
+		local jop = j.op
+		if jop == OP.NEWCLOSURE or jop == OP.DUPCLOSURE then
+			curCloReg = j.a
+		elseif jop ~= OP.CAPTURE then
+			curCloReg = nil
+		end
 		-- v16k perf_c1 (CB): lazily analyzed: each read's web gets the read's pc (the definitions' pcs come from the
 		-- writes below, the parameter's 0 after the loop) -- what the two loops below give from the lists
 		if duRun then
@@ -684,6 +699,46 @@ local function buildWebs(p)
 					end
 				end
 			end
+			if jop == OP.CAPTURE then
+				if j.a == 1 then
+					local w = duRun.readWeb(j, j.b, find)
+					if w ~= nil then
+						refCapWebs = refCapWebs or {}
+						refCapWebs[w] = true
+						if j.b ~= curCloReg then
+							otherCapWebs = otherCapWebs or {}
+							otherCapWebs[w] = true
+						end
+					end
+				elseif j.a == 0 and j.b ~= curCloReg then
+					local w = duRun.readWeb(j, j.b, find)
+					if w ~= nil then
+						otherCapWebs = otherCapWebs or {}
+						otherCapWebs[w] = true
+					end
+				end
+			else
+				if j.capRefs then
+					for cr in j.capRefs do
+						local w = duRun.readWeb(j, cr, find)
+						if w ~= nil then
+							refCapWebs = refCapWebs or {}
+							refCapWebs[w] = true
+							otherCapWebs = otherCapWebs or {}
+							otherCapWebs[w] = true
+						end
+					end
+				end
+				if j.capVals then
+					for cv in j.capVals do
+						local w = duRun.readWeb(j, cv, find)
+						if w ~= nil then
+							otherCapWebs = otherCapWebs or {}
+							otherCapWebs[w] = true
+						end
+					end
+				end
+			end
 		end
 		-- All reaching definitions share a web. Their writes contribute their own
 		-- pcs below; only the parameter (-1, appended last) has no write.
@@ -696,6 +751,15 @@ local function buildWebs(p)
 			end
 			if not h or jpc > h then
 				hi[w] = jpc
+			end
+			if (jop == OP.CAPTURE and j.a == 1 and r == j.b) or (j.capRefs and j.capRefs[r]) then
+				refCapWebs = refCapWebs or {}
+				refCapWebs[w] = true
+			end
+			if (jop == OP.CAPTURE and (j.a == 0 or j.a == 1) and r == j.b and r ~= curCloReg)
+				or (j.capRefs and j.capRefs[r]) or (j.capVals and j.capVals[r]) then
+				otherCapWebs = otherCapWebs or {}
+				otherCapWebs[w] = true
 			end
 		end
 		for _, r in j.writes do -- v16k perf_c1 (CB): = the keys of j.defUses (a lazy table has none yet)
@@ -714,6 +778,8 @@ local function buildWebs(p)
 			table.insert(back, { t, j.pc })
 		end
 	end
+	p.refCapWebs = refCapWebs
+	p.otherCapWebs = otherCapWebs
 	if duRun then
 		for r = 0, p.numparams - 1 do
 			if duRun.paramLive(r) then
@@ -905,7 +971,7 @@ local function resetToOriginalCode(p, fresh)
 	end
 	p.locvars = p.locvarsBefore.list and table.clone(p.locvarsBefore.list)
 	p.locvarsByReg, p.inlinedLvCache, p.inlinedLvPreps, p.kvInfo, p.insns = nil, nil, nil, nil, nil
-	p.nonConstDefs = nil
+	p.nonConstDefs, p.refCapWebs, p.otherCapWebs = nil, nil, nil
 end
 
 local function analyzeProto(chunk, p)

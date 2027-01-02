@@ -793,3 +793,274 @@ end
 register("f", fn2_2)
 local direct = fn2_2()
 print(direct, handlers.f(), fn2)
+
+--== DL_IDENT_MULTIPLE_HANDLERS
+-- Repeated creation identity for DL_MULTIPLE_HANDLERS: DUPCLOSURE must share each registered handler.
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seenClick, seenHover, seenClose = {}, {}, {}
+for i = 1, 2 do
+	local function onClick()
+		return debug.info(1, "n")
+	end
+	local function onHover()
+		return debug.info(1, "n")
+	end
+	local function onClose()
+		return debug.info(1, "n")
+	end
+	register("click", onClick)
+	register("hover", onHover)
+	register("close", onClose)
+	seenClick[i], seenHover[i], seenClose[i] = onClick, onHover, onClose
+end
+print(rawequal(seenClick[1], seenClick[2]), rawequal(seenHover[1], seenHover[2]), rawequal(seenClose[1], seenClose[2]))
+print(debug.info(handlers.click, "n"), handlers.click(), debug.info(handlers.hover, "n"), handlers.hover(), debug.info(handlers.close, "n"), handlers.close())
+
+--== DL_IDENT_METHOD_BRIDGE
+-- Repeated creation identity for DL_METHOD_BRIDGE.
+local registry = {handlers = {}}
+function registry:register(key, fn)
+	self.handlers[key] = fn
+end
+local function bridge(object, name, callback)
+	object:register(name, callback)
+end
+local seen = {}
+for i = 1, 2 do
+	local function onMove()
+		return debug.info(1, "n")
+	end
+	bridge(registry, "move", onMove)
+	seen[i] = onMove
+end
+print(rawequal(seen[1], seen[2]), debug.info(registry.handlers.move, "n"), registry.handlers.move())
+
+--== DL_IDENT_NESTED_INLINING
+-- Repeated creation identity for DL_NESTED_INLINING.
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local function middle(key, callback)
+	register(key, callback)
+end
+local function outer(tag, handler)
+	middle(tag, handler)
+end
+local seen = {}
+for i = 1, 2 do
+	local function onChange()
+		return debug.info(1, "n")
+	end
+	outer("change", onChange)
+	seen[i] = onChange
+end
+print(rawequal(seen[1], seen[2]), debug.info(handlers.change, "n"), handlers.change())
+
+--== DL_IDENT_ANONYMOUS_CONTROL
+-- Repeated creation identity for DL_ANONYMOUS_CONTROL.
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local handler = function()
+		return debug.info(1, "n")
+	end
+	register("anonymous", handler)
+	seen[i] = handler
+end
+print(rawequal(seen[1], seen[2]), debug.info(handlers.anonymous, "n"), handlers.anonymous())
+
+--== DL_IDENT_RECURSIVE_HANDLER
+-- Repeated creation identity for DL_RECURSIVE_HANDLER (formerly broken by R23 protect).
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local function onTick(n)
+		if n > 0 then
+			return onTick(n - 1)
+		end
+		return debug.info(1, "n")
+	end
+	register("tick", onTick)
+	seen[i] = onTick
+end
+print(rawequal(seen[1], seen[2]), debug.info(handlers.tick, "n"), handlers.tick(2))
+
+--== DLR_IDENT_01_inlined_level_identity
+-- Repeated creation identity + O2-inlined recursive level identity (DLR01 shape).
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local function f(n)
+		if n > 0 then
+			return f(n - 1)
+		end
+		return debug.info(1, "f")
+	end
+	register("f", f)
+	local r0 = f(0)
+	local r1 = f(1)
+	seen[i] = f
+	print(r0 == f, r1 == f, handlers.f(1) == f)
+end
+print(rawequal(seen[1], seen[2]))
+
+--== DLR_IDENT_03_called_from_closure
+-- Repeated creation identity + upvalue call site from nested closure (DLR03 shape).
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local M = {}
+function M.make()
+	local function f(n)
+		if n > 0 then
+			return f(n - 1)
+		end
+		return debug.info(1, "f")
+	end
+	register("f", f)
+	local function d(k)
+		local r = f(k)
+		return r == f
+	end
+	return f, d(0), d(1), d(2)
+end
+local a, a0, a1, a2 = M.make()
+local b, b0, b1, b2 = M.make()
+print(rawequal(a, b), a0, a1, a2, b0, b1, b2)
+
+--== DLR_IDENT_04_arity_frames
+-- Repeated creation identity + debug.info(1, "a") arity/vararg frame check (DLR04 shape).
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local function f(n)
+		if n > 0 then
+			return f(n - 1)
+		end
+		local a, va = debug.info(1, "a")
+		return a * 10 + (va and 1 or 0)
+	end
+	register("f", f)
+	local x0 = f(0)
+	local x1 = f(1)
+	seen[i] = f
+	print(x0, x1, handlers.f(1))
+end
+print(rawequal(seen[1], seen[2]))
+
+--== DLR_IDENT_20_inlined_level_in_function
+-- Repeated creation identity + nested-function if-expression recursive call (DLR20 shape).
+local function outer(k)
+	local handlers = {}
+	local function register(name, fn)
+		handlers[name] = fn
+	end
+	local seen = {}
+	for i = 1, 2 do
+		local function walk(n)
+			if n > 0 then
+				return walk(n - 1)
+			end
+			return debug.info(1, "f")
+		end
+		register("w", walk)
+		local w0 = walk(0)
+		local w1 = walk(k)
+		seen[i] = walk
+		print(w0 == walk, w1 == walk, handlers.w(1) == walk)
+	end
+	return rawequal(seen[1], seen[2])
+end
+print(outer(1))
+print(outer(2))
+
+--== DLR_IDENT_22_unique_rename
+-- Repeated creation identity for DLR22 uniqueName boundary shape.
+local f = { "outer" }
+local LOG = {}
+local function show(tag, f)
+	LOG[#LOG + 1] = tag .. ":" .. tostring(debug.info(f, "n"))
+end
+local seen = {}
+for i = 1, 2 do
+	local function f2(n)
+		return debug.info(1, "f") == f2
+	end
+	show("x", f2)
+	local r2 = f2(1)
+	seen[i] = f2
+	print(f[1], r2)
+end
+print(rawequal(seen[1], seen[2]), table.concat(LOG, " "))
+
+--== DLP_IDENT_01_global_collision
+-- Repeated creation identity for DLP01 global collision shape.
+fn = "global"
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local function fn2()
+		return debug.info(1, "f") == fn2
+	end
+	register("f", fn2)
+	seen[i] = fn2
+	print(fn2(), handlers.f())
+end
+print(rawequal(seen[1], seen[2]), fn)
+
+--== DLP_IDENT_02_local_collision
+-- Repeated creation identity for DLP02 local collision shape.
+local fn = { value = tonumber("7") }
+local handlers = {}
+local function register(name, fn)
+	handlers[name] = fn
+end
+local seen = {}
+for i = 1, 2 do
+	local function fn2()
+		return debug.info(1, "f") == fn2
+	end
+	register("f", fn2)
+	fn.value += 1
+	seen[i] = fn2
+	print(fn2(), handlers.f())
+end
+print(rawequal(seen[1], seen[2]), fn.value)
+
+--== DLP_IDENT_03_digit_collision
+-- Repeated creation identity for DLP03 digit-suffix collision shape.
+fn2 = "global"
+local handlers = {}
+local function register(name, fn2)
+	handlers[name] = fn2
+end
+local seen = {}
+for i = 1, 2 do
+	local function fn2_2()
+		return debug.info(1, "f") == fn2_2
+	end
+	register("f", fn2_2)
+	seen[i] = fn2_2
+	print(fn2_2(), handlers.f())
+end
+print(rawequal(seen[1], seen[2]), fn2)

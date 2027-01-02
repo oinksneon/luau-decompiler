@@ -10693,3 +10693,40 @@ local t, put = make()
 local keys = {}
 for k in pairs(t) do keys[#keys + 1] = tostring(k) end
 print(table.concat(keys, ","), #t, rawlen(t), type(put))
+
+--== PRF_OPEN_B5_1LINE_CHAIN
+-- PR #53 (C12, tracked for F2 / v17.2): fully single-line inline-depth-5 chain (`h0..h5` + caller on line 1).
+-- Fails O2g0-g2 normal/roblox identically on v16j, main, and PR #53 (Step 4 body-copy heuristic removed per C12
+-- to eliminate the N>=13 minified helper-count cliff).
+local function note() local d = 0 while debug.info(d + 1, "f") do d += 1 end return d end local obj = setmetatable({}, { __mul = note }) local function h0(x) return x * 2 end local function h1(x) return h0(x) end local function h2(x) return h1(x) end local function h3(x) return h2(x) end local function h4(x) return h3(x) end local function h5(x) return h4(x) end print(h5(obj))
+
+--== PRF_OPEN_SONNET_V5_B1
+-- PR #53 (C12, Sonnet v5 B1, tracked for F2 / v17.2): single-line inline-depth-5 chain (`f -> w1..w6` on line 1).
+-- Fails O2g0-g2 normal/roblox identically on v16j, main, and PR #53.
+local function f() return debug.info(1, "f") end local function w1() local r = f() == f return r end local function w2() local r = w1() return r end local function w3() local r = w2() return r end local function w4() local r = w3() return r end local function w5() local r = w4() return r end local function w6() local r = w5() return r end local t = {} t.a = w6 local r = t.a() return r
+
+--== PRF_OPEN_ASTRA_V6_B9_LEN
+-- PR #53 (C12, Astra v6 B9 `#x` variant, tracked for F2 / v17.2): single-line depth-5 chain with erased tail and `__len`.
+-- Fails O2g0-g2 normal/roblox identically on v16j, main, and PR #53 (B9 moot since Step 4 was removed).
+local function note() local d = 0 while debug.info(d + 1, "f") do d += 1 end return d end local obj = setmetatable({}, { __len = note }) local function h0(x) return #x end local function h1(x) x.x = 42 return h0(x) end local function h2(x) return h1(x) end local function h3(x) return h2(x) end local function h4(x) return h3(x) end local function h5(x) return h4(x) end print(h5(obj))
+
+--== PRF_OPEN_ASTRA_V6_B9_UNM
+-- PR #53 (C12, Astra v6 B9 `-x` variant, tracked for F2 / v17.2): single-line depth-5 chain with erased tail and `__unm`.
+-- Fails O2g0-g2 normal/roblox identically on v16j, main, and PR #53 (B9 moot since Step 4 was removed).
+local function note() local d = 0 while debug.info(d + 1, "f") do d += 1 end return d end local obj = setmetatable({}, { __unm = note }) local function h0(x) return -x end local function h1(x) x.x = 42 return h0(x) end local function h2(x) return h1(x) end local function h3(x) return h2(x) end local function h4(x) return h3(x) end local function h5(x) return h4(x) end print(h5(obj))
+
+--== PRF_OPEN_ASTRA_V6_B10_PREFIX28
+-- PR #53 (C12, Astra v6 B10, tracked for F2 / v17.2): single-line depth-5 chain prefixed by 28 unrelated functions on line 1.
+-- Fails O2g0-g2 normal/roblox identically on v16j, main, and PR #53 (B10 moot since Step 4 was removed).
+local function note() local d = 0 while debug.info(d + 1, "f") do d += 1 end return d end local obj = setmetatable({}, { __mul = note }) local function g0() return 0 end local function g1() return 1 end local function g2() return 2 end local function g3() return 3 end local function g4() return 4 end local function g5() return 5 end local function g6() return 6 end local function g7() return 7 end local function g8() return 8 end local function g9() return 9 end local function g10() return 10 end local function g11() return 11 end local function g12() return 12 end local function g13() return 13 end local function g14() return 14 end local function g15() return 15 end local function g16() return 16 end local function g17() return 17 end local function g18() return 18 end local function g19() return 19 end local function g20() return 20 end local function g21() return 21 end local function g22() return 22 end local function g23() return 23 end local function g24() return 24 end local function g25() return 25 end local function g26() return 26 end local function g27() return 27 end local function h0(x) return x * 2 end local function h1(x) return h0(x) end local function h2(x) return h1(x) end local function h3(x) return h2(x) end local function h4(x) return h3(x) end local function h5(x) return h4(x) end print(h5(obj))
+
+--== PRF_OPEN_INFO_DYN_ONLY_REASSIGN
+-- PR #53 (C13, Sonnet v7 Informational, tracked for F2 / v17.2): function reached only dynamically (`t[1](print)`)
+-- that reassigns its parameter callee internally (`h = note`). Fails O2g1 identically on v16j, main, and PR #53 v4-v11.
+local function note() return debug.info(1, "f") end local function g(h) h = note return h() == note end local t = {g} local r = t[1](print) return r
+
+--== PRF_OPEN_SV10_V1_CAVEAT_REAL_REASSIGN
+-- PR #53 (Opus v10 SOFT_FOR HEAD-LOSS, Sonnet v10 V10-1 Variant C caveat, tracked for F2 / v17.2):
+-- `local f = print; f = function(x) x() ... end; return f(print) == f` (real reassignment of a closure local on line 1;
+-- fails O2g1 on v16j, main, v9, and v11 after Variant C closed dead do/for register reuse `SV10_V1_*`).
+local f = print f = function(x) x() return debug.info(1,"f") end return f(print) == f
